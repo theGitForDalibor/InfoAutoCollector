@@ -141,3 +141,7 @@ def get_proxy_url() -> str:
         or os.getenv("HTTPS_PROXY")
         or ""
     ).strip()
+
+
+def get_ui_auth_token() -> str:
+    return os.getenv("UI_AUTH_TOKEN", "").strip()

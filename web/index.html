@@ -30,14 +30,31 @@
     select, input[type="number"] { padding: 5px 8px; border: 1px solid var(--border); border-radius: 6px; font-size: 13px; }
     iframe { width: 100%; flex: 1; border: 1px solid var(--border); border-radius: 8px; background: #fff; min-height: 460px; }
     .msg { font-size: 12px; color: #047857; min-height: 18px; }
+    .auth-overlay { position: fixed; inset: 0; background: #f3f5f8; display: flex; align-items: center; justify-content: center; z-index: 999; }
+    .auth-card { width: 360px; background: #fff; border: 1px solid var(--border); border-radius: 10px; padding: 24px; box-shadow: 0 8px 24px rgba(0,0,0,0.08); }
+    .auth-card h2 { margin: 0 0 8px 0; font-size: 18px; }
+    .auth-card p { margin: 0 0 14px 0; font-size: 13px; color: var(--muted); }
+    .auth-card input { width: 100%; padding: 9px 10px; border: 1px solid var(--border); border-radius: 6px; font-size: 14px; margin-bottom: 10px; }
+    .auth-err { color: #dc2626; font-size: 12px; min-height: 16px; margin-top: 6px; }
   </style>
 </head>
 <body>
+  <div class="auth-overlay" id="auth-overlay" style="display:none;">
+    <div class="auth-card">
+      <h2>InfoAutoCollector 访问鉴权</h2>
+      <p>请输入访问 Token 以进入分层编辑与预览台</p>
+      <input type="password" id="auth-token-input" placeholder="输入 UI_AUTH_TOKEN" onkeydown="if(event.key==='Enter') doLogin()" />
+      <button class="btn primary" style="width:100%;" onclick="doLogin()">验证并进入</button>
+      <div class="auth-err" id="auth-err"></div>
+    </div>
+  </div>
+
   <header>
     <h1>InfoAutoCollector · 分层编辑与预览台</h1>
     <div class="tabs">
       <button class="tab-btn active" onclick="switchChannel('global')" id="tab-global">全球综合新闻 (global)</button>
       <button class="tab-btn" onclick="switchChannel('ai')" id="tab-ai">AI 与工程前沿 (ai)</button>
+      <button class="tab-btn" onclick="doLogout()" id="btn-logout" style="display:none;">退出</button>
     </div>
   </header>
 
@@ -96,6 +113,10 @@
 
     async function refreshAll() {
       const res = await fetch('/api/channels');
+      if (res.status === 401) {
+        document.getElementById('auth-overlay').style.display = 'flex';
+        return;
+      }
       stateData = await res.json();
       renderChannel();
     }
@@ -236,7 +257,45 @@
       await refreshAll();
     }
 
-    refreshAll();
+    async function initApp() {
+      const res = await fetch('/api/auth/status');
+      const st = await res.json();
+      if (st.auth_required) {
+        document.getElementById('btn-logout').style.display = 'inline-block';
+      }
+      if (st.auth_required && !st.authenticated) {
+        document.getElementById('auth-overlay').style.display = 'flex';
+        return;
+      }
+      document.getElementById('auth-overlay').style.display = 'none';
+      await refreshAll();
+    }
+
+    async function doLogin() {
+      const token = document.getElementById('auth-token-input').value.trim();
+      const errEl = document.getElementById('auth-err');
+      errEl.textContent = '';
+      const res = await fetch('/api/auth/login', {
+        method: 'POST',
+        headers: {'Content-Type': 'application/json'},
+        body: JSON.stringify({token})
+      });
+      if (!res.ok) {
+        const d = await res.json().catch(() => ({}));
+        errEl.textContent = d.error || '鉴权失败';
+        return;
+      }
+      document.getElementById('auth-overlay').style.display = 'none';
+      document.getElementById('auth-token-input').value = '';
+      await refreshAll();
+    }
+
+    async function doLogout() {
+      await fetch('/api/auth/logout', {method: 'POST'});
+      document.getElementById('auth-overlay').style.display = 'flex';
+    }
+
+    initApp();
   </script>
 </body>
 </html>

@@ -146,6 +146,40 @@ class TestPipelineCore(unittest.TestCase):
         self.assertIn("ai", payload["channels"])
         self.assertGreaterEqual(len(payload["prompts"]), 4)
 
+    def test_web_auth_enforced_when_token_set(self):
+        import threading
+        import urllib.error
+        import urllib.request
+        from http.server import ThreadingHTTPServer
+        from web.server import BriefingUIHandler
+
+        old_tok = os.environ.get("UI_AUTH_TOKEN")
+        os.environ["UI_AUTH_TOKEN"] = "unit-test-secret-token"
+        server = ThreadingHTTPServer(("127.0.0.1", 0), BriefingUIHandler)
+        port = server.server_address[1]
+        t = threading.Thread(target=server.serve_forever, daemon=True)
+        t.start()
+        try:
+            with self.assertRaises(urllib.error.HTTPError) as ctx:
+                urllib.request.urlopen(f"http://127.0.0.1:{port}/api/channels")
+            self.assertEqual(ctx.exception.code, 401)
+
+            req = urllib.request.Request(
+                f"http://127.0.0.1:{port}/api/channels",
+                headers={"Authorization": "Bearer unit-test-secret-token"},
+            )
+            with urllib.request.urlopen(req) as resp:
+                self.assertEqual(resp.status, 200)
+                data = json.loads(resp.read().decode("utf-8"))
+                self.assertIn("global", data["channels"])
+        finally:
+            server.shutdown()
+            server.server_close()
+            if old_tok is None:
+                os.environ.pop("UI_AUTH_TOKEN", None)
+            else:
+                os.environ["UI_AUTH_TOKEN"] = old_tok
+
 
 if __name__ == "__main__":
     unittest.main()

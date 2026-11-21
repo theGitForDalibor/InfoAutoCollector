@@ -1,10 +1,13 @@
 """Stdlib ThreadingHTTPServer providing channel dashboard, editors, and preview APIs."""
 
+import hashlib
+import hmac
 import json
 import os
 import re
 import urllib.parse
 from http import HTTPStatus
+from http.cookies import SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any, Dict, List
 
@@ -12,6 +15,7 @@ from core.config import (
     CHANNELS,
     PROMPTS_DIR,
     get_channel_paths,
+    get_ui_auth_token,
     load_dotenv,
     load_profile,
     load_prompt_text,
@@ -24,6 +28,15 @@ from run import run_channel
 
 _SAFE_PROMPT_RE = re.compile(r"^[a-zA-Z0-9_.-]+\.txt$")
 _SAFE_HTML_RE = re.compile(r"^[a-zA-Z0-9_.-]+\.html$")
+_SESSION_COOKIE_NAME = "iac_session"
+
+
+def _compute_session_sig(token: str) -> str:
+    return hmac.new(
+        token.encode("utf-8"),
+        b"info_auto_collector_ui_session_v1",
+        hashlib.sha256,
+    ).hexdigest()
 
 
 def _list_html_files(directory: str, limit: int = 20) -> List[str]:
@@ -63,13 +76,48 @@ class BriefingUIHandler(BaseHTTPRequestHandler):
     def log_message(self, format: str, *args: Any) -> None:
         return
 
-    def _send_json(self, payload: Any, status: int = HTTPStatus.OK) -> None:
+    def _send_json(
+        self,
+        payload: Any,
+        status: int = HTTPStatus.OK,
+        extra_headers: Dict[str, str] | None = None,
+    ) -> None:
         body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
         self.send_response(status)
         self.send_header("Content-Type", "application/json; charset=utf-8")
         self.send_header("Content-Length", str(len(body)))
+        if extra_headers:
+            for k, v in extra_headers.items():
+                self.send_header(k, v)
         self.end_headers()
         self.wfile.write(body)
+
+    def _is_authenticated(self) -> bool:
+        expected = get_ui_auth_token()
+        if not expected:
+            return True
+
+        auth_header = (self.headers.get("Authorization") or "").strip()
+        if auth_header.lower().startswith("bearer "):
+            candidate = auth_header[7:].strip()
+            if hmac.compare_digest(candidate, expected):
+                return True
+
+        x_token = (self.headers.get("X-Auth-Token") or "").strip()
+        if x_token and hmac.compare_digest(x_token, expected):
+            return True
+
+        cookie_header = self.headers.get("Cookie") or ""
+        if cookie_header:
+            cookie = SimpleCookie()
+            try:
+                cookie.load(cookie_header)
+                morsel = cookie.get(_SESSION_COOKIE_NAME)
+                if morsel and hmac.compare_digest(morsel.value, _compute_session_sig(expected)):
+                    return True
+            except Exception:
+                pass
+        return False
 
     def _send_html(self, html_text: str, status: int = HTTPStatus.OK) -> None:
         body = html_text.encode("utf-8")
@@ -97,6 +145,15 @@ class BriefingUIHandler(BaseHTTPRequestHandler):
             index_path = os.path.join(os.path.dirname(__file__), "index.html")
             with open(index_path, "r", encoding="utf-8") as f:
                 return self._send_html(f.read())
+
+        if path == "/api/auth/status":
+            expected = get_ui_auth_token()
+            return self._send_json(
+                {"auth_required": bool(expected), "authenticated": self._is_authenticated()}
+            )
+
+        if not self._is_authenticated():
+            return self._send_json({"error": "Unauthorized"}, HTTPStatus.UNAUTHORIZED)
 
         if path == "/api/channels":
             return self._send_json(build_channels_payload())
@@ -131,6 +188,28 @@ class BriefingUIHandler(BaseHTTPRequestHandler):
     def do_POST(self) -> None:
         parsed = urllib.parse.urlparse(self.path)
         path = parsed.path
+
+        if path == "/api/auth/login":
+            expected = get_ui_auth_token()
+            if not expected:
+                return self._send_json({"ok": True, "auth_required": False})
+            try:
+                body = self._read_json_body()
+                candidate = str(body.get("token", "")).strip()
+            except Exception:
+                return self._send_json({"error": "Invalid JSON body"}, HTTPStatus.BAD_REQUEST)
+            if not hmac.compare_digest(candidate, expected):
+                return self._send_json({"error": "Token 无效"}, HTTPStatus.UNAUTHORIZED)
+            sig = _compute_session_sig(expected)
+            cookie_val = f"{_SESSION_COOKIE_NAME}={sig}; Path=/; HttpOnly; SameSite=Lax; Max-Age=604800"
+            return self._send_json({"ok": True}, extra_headers={"Set-Cookie": cookie_val})
+
+        if path == "/api/auth/logout":
+            cookie_val = f"{_SESSION_COOKIE_NAME}=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0"
+            return self._send_json({"ok": True}, extra_headers={"Set-Cookie": cookie_val})
+
+        if not self._is_authenticated():
+            return self._send_json({"error": "Unauthorized"}, HTTPStatus.UNAUTHORIZED)
 
         if path.startswith("/api/channels/") and path.endswith("/profile"):
             ch = path[len("/api/channels/") : -len("/profile")]
