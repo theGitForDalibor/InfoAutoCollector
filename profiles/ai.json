@@ -5,8 +5,15 @@
   "accent_color": "#0f766e",
   "enabled": true,
   "window_hours": 48,
-  "target_count": 10,
-  "candidate_pool_size": 30,
+  "target_count": 8,
+  "candidate_pool_size": 40,
+  "pool_config": {
+    "min_per_source": 4,
+    "max_source_share": 0.45,
+    "source_caps": {
+      "arXiv cs.AI/CL": 6
+    }
+  },
   "enable_full_text": true,
   "soft_caps": {
     "max_per_source": 4,
@@ -15,10 +22,10 @@
     "min_summary_chars": 20
   },
   "focus_topics": [
-    "AI Agent 框架与协议（LangGraph / MCP / Spring AI）",
+    "AI Agent 框架、Coding Agent 与 MCP 协议（LangGraph / MCP / Spring AI）",
+    "大模型发布、能力评测与 RAG 架构实践",
     "大模型推理优化与本地部署（vLLM / Ollama）",
-    "AI 评测、可观测性与工程质量（Langfuse / Phoenix / Ragas）",
-    "官方模型与前沿研究发布"
+    "AI 评测、可观测性与工程质量（Langfuse / Phoenix / Ragas）"
   ],
   "prompts": {
     "stage1": "ai_stage1.txt",

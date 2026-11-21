@@ -19,6 +19,7 @@ from core.fetcher import FullTextFetcher
 from core.llm import LLMError, SemanticEditor
 from core.memory import EventMemory
 from core.models import NewsItem
+from core.pool import build_candidate_pool
 from core.qa import QualityGate
 from core.sender import BriefingRenderer, EmailSender, save_html_archive
 from core.state import SendJournalManager, StateManager
@@ -99,9 +100,16 @@ def run_channel(
 
     unseen = state_mgr.filter_unseen(raw_items)
     deduped = deduplicate_items(unseen)
-    deduped.sort(key=lambda x: (x.source_tier, -(len(x.content or ""))))
-    pool_size = int(profile.get("candidate_pool_size", 30))
-    candidates = deduped[:pool_size]
+    candidates, pool_report = build_candidate_pool(deduped, profile)
+    logger.info(
+        "[%s] Funnel: raw=%d unseen=%d deduped=%d pool=%d sources=%s",
+        channel_id,
+        len(raw_items),
+        len(unseen),
+        len(deduped),
+        len(candidates),
+        pool_report.get("by_source", {}),
+    )
 
     memory_ctx = memory.format_context()
     editor = SemanticEditor()
@@ -120,6 +128,11 @@ def run_channel(
             for src_key, src_cfg in profile.get("sources", {}).items()
             if isinstance(src_cfg, dict) and src_cfg.get("use_proxy")
         }
+        proxy_sources.update(
+            feed.get("name", feed.get("id", ""))
+            for feed in profile.get("rss_feeds", [])
+            if isinstance(feed, dict) and feed.get("use_proxy") and (feed.get("name") or feed.get("id"))
+        )
         fetcher = FullTextFetcher(proxy_sources=proxy_sources)
         fetcher.enrich_items(selected)
 
@@ -131,8 +144,23 @@ def run_channel(
         logger.error("[%s] Stage 2 LLM failed: %s", channel_id, exc)
         return {"channel": channel_id, "status": "llm_stage2_failed", "error": str(exc)}
 
+    stage2_report = dict(getattr(editor, "last_stage2_report", {}))
+    if selected and not analyzed:
+        logger.error("[%s] Stage 2 returned 0 valid items; aborting send.", channel_id)
+        return {
+            "channel": channel_id,
+            "status": "llm_stage2_all_failed",
+            "stage2_report": stage2_report,
+        }
+
     qa_gate = QualityGate()
     passed, qa_report = qa_gate.evaluate(analyzed, profile)
+
+    if qa_report.get("rejected"):
+        stage2_report["filtered"] = qa_report["rejected"]
+        if passed:
+            daily_overview = editor.generate_overview(passed, profile, mock=mock)
+            stage2_report["overview_regenerated"] = True
 
     if not passed:
         logger.warning("[%s] No items passed QualityGate; aborting send.", channel_id)
@@ -168,8 +196,10 @@ def run_channel(
             "draft_file": draft_filename,
             "draft_path": draft_path,
             "source_health": source_health,
-            "qa_report": qa_report,
+            "pool_report": pool_report,
             "stage1_meta": stage1_meta,
+            "stage2_report": stage2_report,
+            "qa_report": qa_report,
         }
 
     item_ids = [it.id for it in passed]

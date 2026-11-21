@@ -6,7 +6,7 @@ from datetime import timedelta
 from typing import Any, Dict, List, Tuple
 
 from core.models import NewsItem
-from core.net import fetch_json, fetch_text
+from core.net import fetch_json, fetch_url
 from core.time_utils import clean_html, generate_id, now_shanghai, parse_datetime
 
 logger = logging.getLogger("daily_briefing.channels.global")
@@ -148,8 +148,8 @@ def _fetch_rss_feed(
 ) -> Tuple[List[NewsItem], bool]:
     max_items = int(cfg.get("max_items", 25))
     use_proxy = bool(cfg.get("use_proxy", False))
-    xml_text = fetch_text(url, timeout=15, use_proxy=use_proxy)
-    root = ET.fromstring(xml_text)
+    xml_bytes = fetch_url(url, timeout=15, use_proxy=use_proxy, retries=1)
+    root = ET.fromstring(xml_bytes)
     items: List[NewsItem] = []
 
     for node in root.findall(".//item"):
@@ -191,8 +191,20 @@ def collect_global_news(
 
     runners = {
         "wscn_global": lambda c: _fetch_wscn(c, window_hours),
-        "sina_finance": lambda c: _fetch_sina_roll(c, "新浪财经", "宏观金融", "2510", window_hours),
-        "sina_world": lambda c: _fetch_sina_roll(c, "新浪国际", "地缘政治", "2511", window_hours),
+        "chinanews_world": lambda c: _fetch_rss_feed(
+            "https://www.chinanews.com.cn/rss/world.xml",
+            "中新网国际",
+            "地缘政治",
+            c,
+            window_hours,
+        ),
+        "chinanews_finance": lambda c: _fetch_rss_feed(
+            "https://www.chinanews.com.cn/rss/finance.xml",
+            "中新网财经",
+            "宏观金融",
+            c,
+            window_hours,
+        ),
         "un_news": lambda c: _fetch_rss_feed(
             "https://news.un.org/feed/subscribe/zh/news/all/rss.xml",
             "联合国新闻",
@@ -207,22 +219,32 @@ def collect_global_news(
             c,
             window_hours,
         ),
+        "sina_finance": lambda c: _fetch_sina_roll(c, "新浪财经", "宏观金融", "2510", window_hours),
+        "sina_world": lambda c: _fetch_sina_roll(c, "新浪国际", "地缘政治", "2511", window_hours),
     }
 
     for src_key, runner in runners.items():
-        cfg = sources_cfg.get(src_key, {"enabled": True})
-        if not cfg.get("enabled", True):
-            source_health[src_key] = {"status": "disabled", "count": 0}
+        cfg = sources_cfg.get(src_key)
+        if cfg is None or not cfg.get("enabled", True):
+            if cfg is not None:
+                source_health[src_key] = {"status": "disabled", "count": 0}
             continue
         try:
             fetched, incomplete = runner(cfg)
             all_items.extend(fetched)
             if incomplete:
                 any_incomplete = True
-            source_health[src_key] = {
-                "status": "incomplete" if incomplete else "ok",
-                "count": len(fetched),
-            }
+            if src_key in ("sina_finance", "sina_world") and not fetched:
+                source_health[src_key] = {
+                    "status": "unavailable_stale_upstream",
+                    "count": 0,
+                    "error": "Sina roll API returned historical articles outside window",
+                }
+            else:
+                source_health[src_key] = {
+                    "status": "incomplete" if incomplete else "ok",
+                    "count": len(fetched),
+                }
         except Exception as exc:
             logger.warning("Source %s failed: %s", src_key, exc)
             any_incomplete = True

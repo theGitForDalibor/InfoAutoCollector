@@ -1,0 +1,1827 @@
+diff --git a/channels/ai_engineering.py b/channels/ai_engineering.py
+index fe6662d..534cabe 100644
+--- a/channels/ai_engineering.py
++++ b/channels/ai_engineering.py
+@@ -25,6 +25,68 @@ def _within_window(pub_dt, window_hours: int) -> bool:
+     return pub_dt >= now - timedelta(hours=window_hours)
+ 
+ 
++_IMPORTANT_RELEASE_KEYWORDS = (
++    "security",
++    "cve-",
++    "vulnerability",
++    "breaking change",
++    "breaking:",
++    "critical",
++    "advisory",
++    "hotfix",
++    "feat",
++    "feature",
++    "support",
++    "architect",
++    "major",
++    "performance",
++    "memory",
++    "mcp",
++    "bugfix",
++    "fix:",
++    "fixes",
++)
++_TRIVIAL_RELEASE_KEYWORDS = ("typo", "bump version", "chore:", "docs:", "readme")
++
++
++def _safe_pub_timestamp(item: NewsItem) -> float:
++    try:
++        dt = parse_datetime(item.published_at)
++        return dt.timestamp() if dt is not None else 0.0
++    except Exception:
++        return 0.0
++
++
++def _is_substantive_release(item: NewsItem) -> bool:
++    haystack = f"{item.title} {item.content}".lower()
++    if any(kw in haystack for kw in _IMPORTANT_RELEASE_KEYWORDS):
++        return True
++    if len((item.content or "").strip()) >= 120 and not any(
++        tk in haystack for tk in _TRIVIAL_RELEASE_KEYWORDS
++    ):
++        return True
++    return False
++
++
++def _select_repo_releases(repo_items: List[NewsItem], max_per_repo: int = 2) -> List[NewsItem]:
++    """Prefer latest release per repo; keep up to max_per_repo if older ones carry substantive changes."""
++    if not repo_items:
++        return []
++    cap = max(1, int(max_per_repo))
++    indexed = list(enumerate(repo_items))
++    # Sort descending by valid timestamp while preserving original API order when timestamps are missing/invalid
++    indexed.sort(key=lambda pair: (-_safe_pub_timestamp(pair[1]), pair[0]))
++    ordered = [pair[1] for pair in indexed]
++
++    kept = [ordered[0]]
++    for older in ordered[1:]:
++        if len(kept) >= cap:
++            break
++        if _is_substantive_release(older):
++            kept.append(older)
++    return kept
++
++
+ def _fetch_github_releases(cfg: Dict[str, Any], repos: List[str], window_hours: int) -> List[NewsItem]:
+     items: List[NewsItem] = []
+     use_proxy = bool(cfg.get("use_proxy", False))
+@@ -42,6 +104,7 @@ def _fetch_github_releases(cfg: Dict[str, Any], repos: List[str], window_hours:
+             continue
+         if not isinstance(releases, list):
+             continue
++        repo_items: List[NewsItem] = []
+         for rel in releases:
+             if rel.get("draft"):
+                 continue
+@@ -52,7 +115,7 @@ def _fetch_github_releases(cfg: Dict[str, Any], repos: List[str], window_hours:
+             title = f"{repo} 发布 {rel.get('name') or tag}".strip()
+             link = rel.get("html_url") or f"https://github.com/{repo}/releases"
+             body = clean_html(rel.get("body") or "")[:900]
+-            items.append(
++            repo_items.append(
+                 NewsItem(
+                     id=generate_id("gh", f"{repo}:{tag}:{link}"),
+                     title=title,
+@@ -65,9 +128,13 @@ def _fetch_github_releases(cfg: Dict[str, Any], repos: List[str], window_hours:
+                     collected_at=now_shanghai().isoformat(),
+                 )
+             )
++        items.extend(_select_repo_releases(repo_items, max_per_repo=int(cfg.get("max_per_repo", 2))))
+     return items
+ 
+ 
++_RSS_CONTENT_NS = {"content": "http://purl.org/rss/1.0/modules/content/"}
++
++
+ def _parse_feed_entries(
+     xml_text: str,
+     source_name: str,
+@@ -79,11 +146,16 @@ def _parse_feed_entries(
+     root = ET.fromstring(xml_text)
+     items: List[NewsItem] = []
+ 
+-    # RSS 2.0
++    # RSS 2.0 (supports both <description> and <content:encoded>)
+     for node in root.findall(".//item"):
+         title = clean_html(node.findtext("title") or "")
+         link = (node.findtext("link") or "").strip()
+-        desc = clean_html(node.findtext("description") or "")
++        raw_desc = (
++            node.findtext("description")
++            or node.findtext("content:encoded", default="", namespaces=_RSS_CONTENT_NS)
++            or ""
++        )
++        desc = clean_html(raw_desc)
+         pub_dt = parse_datetime(node.findtext("pubDate"))
+         if not _within_window(pub_dt, window_hours) or not title or not link:
+             continue
+@@ -136,37 +208,126 @@ def _parse_feed_entries(
+     return items
+ 
+ 
++_HN_AI_KEYWORDS = (
++    "ai",
++    "llm",
++    "agent",
++    "gpt",
++    "claude",
++    "gemini",
++    "deepseek",
++    "openai",
++    "anthropic",
++    "model",
++    "mcp",
++    "rag",
++    "langchain",
++    "langgraph",
++    "vllm",
++    "ollama",
++    "coding",
++    "inference",
++    "benchmark",
++    "eval",
++)
++
++
++def build_hn_algolia_url(
++    window_hours: int,
++    min_points: int = 15,
++    hits_per_page: int = 30,
++    query: str = "",
++) -> str:
++    cutoff_ts = int(now_shanghai().timestamp() - window_hours * 3600)
++    filter_expr = f"created_at_i>{cutoff_ts},points>{min_points}" if min_points > 0 else f"created_at_i>{cutoff_ts}"
++    numeric_filters = urllib.parse.quote(filter_expr)
++    q_part = f"&query={urllib.parse.quote(query)}" if query else ""
++    return (
++        "https://hn.algolia.com/api/v1/search_by_date"
++        f"?tags=story{q_part}&numericFilters={numeric_filters}&hitsPerPage={hits_per_page}"
++    )
++
++
++def _is_hn_ai_relevant(title: str, body_text: str = "", url: str = "") -> bool:
++    combined = f" {(title or '').lower()} {(body_text or '').lower()} {(url or '').lower()} "
++    for kw in _HN_AI_KEYWORDS:
++        if len(kw) <= 3:
++            if (
++                f" {kw} " in combined
++                or f"{kw}:" in combined
++                or f"({kw})" in combined
++                or f"{kw}-" in combined
++                or f"/{kw}" in combined
++            ):
++                return True
++        elif kw in combined:
++            return True
++    return False
++
++
+ def _fetch_hn_ai(cfg: Dict[str, Any], window_hours: int) -> List[NewsItem]:
+     max_items = int(cfg.get("max_items", 20))
++    min_points = int(cfg.get("min_points", 15))
+     use_proxy = bool(cfg.get("use_proxy", False))
+-    query = urllib.parse.quote("LLM OR AI agent OR OpenAI OR Anthropic OR DeepSeek")
+-    url = f"https://hn.algolia.com/api/v1/search_by_date?tags=story&query={query}&hitsPerPage={max_items}"
+-    data = fetch_json(url, timeout=12, use_proxy=use_proxy)
+-    items: List[NewsItem] = []
+-    for hit in (data or {}).get("hits") or []:
++
++    urls = [
++        build_hn_algolia_url(window_hours=window_hours, min_points=min_points, hits_per_page=30, query=""),
++        build_hn_algolia_url(window_hours=window_hours, min_points=0, hits_per_page=25, query="AI agent LLM MCP"),
++        build_hn_algolia_url(window_hours=window_hours, min_points=0, hits_per_page=25, query="RAG coding agent vLLM LangGraph"),
++    ]
++
++    hits_by_id: Dict[str, Dict[str, Any]] = {}
++    succeeded_queries = 0
++    last_exc: Exception | None = None
++
++    for url in urls:
++        try:
++            data = fetch_json(url, timeout=12, use_proxy=use_proxy, retries=1)
++            succeeded_queries += 1
++            for hit in (data or {}).get("hits") or []:
++                oid = str(hit.get("objectID") or "").strip()
++                if oid and oid not in hits_by_id:
++                    hits_by_id[oid] = hit
++        except Exception as exc:
++            last_exc = exc
++            logger.warning("HN Algolia query failed (%s): %s", url, exc)
++
++    if succeeded_queries == 0 and last_exc is not None:
++        raise last_exc
++
++    ranked: List[Tuple[int, NewsItem]] = []
++    for oid, hit in hits_by_id.items():
+         pub_dt = parse_datetime(hit.get("created_at"))
+         if not _within_window(pub_dt, window_hours):
+             continue
+         title = clean_html(hit.get("title") or "")
+-        link = hit.get("url") or f"https://news.ycombinator.com/item?id={hit.get('objectID', '')}"
+-        if not title:
++        story_text = clean_html(hit.get("story_text") or "")
++        link = hit.get("url") or f"https://news.ycombinator.com/item?id={oid}"
++        if not title or not _is_hn_ai_relevant(title, story_text, link):
+             continue
+-        points = hit.get("points") or 0
+-        comments = hit.get("num_comments") or 0
+-        items.append(
+-            NewsItem(
+-                id=generate_id("hn", str(hit.get("objectID") or link)),
+-                title=title,
+-                content=f"Hacker News 讨论：{points} points, {comments} comments.",
+-                url=link,
+-                source_name="Hacker News",
+-                source_tier=int(cfg.get("tier", 2)),
+-                category="工程社区讨论",
+-                published_at=pub_dt.isoformat() if pub_dt else "",
+-                collected_at=now_shanghai().isoformat(),
++        points = int(hit.get("points") or 0)
++        comments = int(hit.get("num_comments") or 0)
++        snippet = f" ({story_text[:240]})" if story_text else ""
++        ranked.append(
++            (
++                points + comments * 2,
++                NewsItem(
++                    id=generate_id("hn", oid or link),
++                    title=title,
++                    content=f"Hacker News 讨论：{points} points, {comments} comments.{snippet}",
++                    url=link,
++                    source_name="Hacker News",
++                    source_tier=int(cfg.get("tier", 2)),
++                    category="工程社区讨论",
++                    published_at=pub_dt.isoformat() if pub_dt else "",
++                    collected_at=now_shanghai().isoformat(),
++                    raw_data={"points": points, "comments": comments, "objectID": oid},
++                ),
+             )
+         )
+-    return items
++
++    ranked.sort(key=lambda pair: (-pair[0], pair[1].id))
++    return [pair[1] for pair in ranked[:max_items]]
+ 
+ 
+ def _fetch_arxiv(cfg: Dict[str, Any], window_hours: int) -> List[NewsItem]:
+diff --git a/channels/global_news.py b/channels/global_news.py
+index c06f06a..9fb5d53 100644
+--- a/channels/global_news.py
++++ b/channels/global_news.py
+@@ -6,7 +6,7 @@ from datetime import timedelta
+ from typing import Any, Dict, List, Tuple
+ 
+ from core.models import NewsItem
+-from core.net import fetch_json, fetch_text
++from core.net import fetch_json, fetch_url
+ from core.time_utils import clean_html, generate_id, now_shanghai, parse_datetime
+ 
+ logger = logging.getLogger("daily_briefing.channels.global")
+@@ -148,8 +148,8 @@ def _fetch_rss_feed(
+ ) -> Tuple[List[NewsItem], bool]:
+     max_items = int(cfg.get("max_items", 25))
+     use_proxy = bool(cfg.get("use_proxy", False))
+-    xml_text = fetch_text(url, timeout=15, use_proxy=use_proxy)
+-    root = ET.fromstring(xml_text)
++    xml_bytes = fetch_url(url, timeout=15, use_proxy=use_proxy, retries=1)
++    root = ET.fromstring(xml_bytes)
+     items: List[NewsItem] = []
+ 
+     for node in root.findall(".//item"):
+@@ -191,8 +191,20 @@ def collect_global_news(
+ 
+     runners = {
+         "wscn_global": lambda c: _fetch_wscn(c, window_hours),
+-        "sina_finance": lambda c: _fetch_sina_roll(c, "新浪财经", "宏观金融", "2510", window_hours),
+-        "sina_world": lambda c: _fetch_sina_roll(c, "新浪国际", "地缘政治", "2511", window_hours),
++        "chinanews_world": lambda c: _fetch_rss_feed(
++            "https://www.chinanews.com.cn/rss/world.xml",
++            "中新网国际",
++            "地缘政治",
++            c,
++            window_hours,
++        ),
++        "chinanews_finance": lambda c: _fetch_rss_feed(
++            "https://www.chinanews.com.cn/rss/finance.xml",
++            "中新网财经",
++            "宏观金融",
++            c,
++            window_hours,
++        ),
+         "un_news": lambda c: _fetch_rss_feed(
+             "https://news.un.org/feed/subscribe/zh/news/all/rss.xml",
+             "联合国新闻",
+@@ -207,22 +219,32 @@ def collect_global_news(
+             c,
+             window_hours,
+         ),
++        "sina_finance": lambda c: _fetch_sina_roll(c, "新浪财经", "宏观金融", "2510", window_hours),
++        "sina_world": lambda c: _fetch_sina_roll(c, "新浪国际", "地缘政治", "2511", window_hours),
+     }
+ 
+     for src_key, runner in runners.items():
+-        cfg = sources_cfg.get(src_key, {"enabled": True})
+-        if not cfg.get("enabled", True):
+-            source_health[src_key] = {"status": "disabled", "count": 0}
++        cfg = sources_cfg.get(src_key)
++        if cfg is None or not cfg.get("enabled", True):
++            if cfg is not None:
++                source_health[src_key] = {"status": "disabled", "count": 0}
+             continue
+         try:
+             fetched, incomplete = runner(cfg)
+             all_items.extend(fetched)
+             if incomplete:
+                 any_incomplete = True
+-            source_health[src_key] = {
+-                "status": "incomplete" if incomplete else "ok",
+-                "count": len(fetched),
+-            }
++            if src_key in ("sina_finance", "sina_world") and not fetched:
++                source_health[src_key] = {
++                    "status": "unavailable_stale_upstream",
++                    "count": 0,
++                    "error": "Sina roll API returned historical articles outside window",
++                }
++            else:
++                source_health[src_key] = {
++                    "status": "incomplete" if incomplete else "ok",
++                    "count": len(fetched),
++                }
+         except Exception as exc:
+             logger.warning("Source %s failed: %s", src_key, exc)
+             any_incomplete = True
+diff --git a/core/llm.py b/core/llm.py
+index 25b220a..ac7407a 100644
+--- a/core/llm.py
++++ b/core/llm.py
+@@ -132,6 +132,8 @@ class SemanticEditor:
+ 
+     def __init__(self, client: Optional[DeepSeekClient] = None):
+         self.client = client or DeepSeekClient()
++        self.last_stage2_report: Dict[str, Any] = {}
++        self.last_overview_used_fallback: bool = False
+ 
+     def select_candidates(
+         self,
+@@ -212,14 +214,170 @@ class SemanticEditor:
+             "dropped_count": max(0, len(items) - len(selected)),
+         }
+ 
++    def _apply_analyzed_row(self, it: NewsItem, row: Dict[str, Any]) -> bool:
++        what_happened = str(row.get("what_happened", "")).strip()
++        if not what_happened:
++            return False
++        if row.get("title_zh"):
++            it.title = str(row["title_zh"]).strip()
++        it.what_happened = what_happened
++        it.background_cause = str(row.get("background_cause", "")).strip()
++        it.impact_analysis = str(row.get("impact_analysis", "")).strip()
++        it.future_watch = str(row.get("future_watch", "")).strip()
++        it.event_id = str(row.get("event_id", it.event_id or "")).strip()
++        it.uncertainty_note = str(row.get("uncertainty_note", "")).strip()
++        if isinstance(row.get("key_facts"), list):
++            it.key_facts = [str(x) for x in row["key_facts"][:6]]
++        if row.get("category"):
++            it.category = str(row["category"]).strip()
++        if row.get("region"):
++            it.region = str(row["region"]).strip()
++        it.is_verified = True
++        return True
++
++    def _build_evidence_payload(
++        self,
++        items: List[NewsItem],
++        profile: Dict[str, Any],
++        memory_context: str,
++    ) -> str:
++        evidence_list = [
++            {
++                "id": it.id,
++                "title": it.title,
++                "source": it.source_name,
++                "published_at": it.published_at,
++                "url": it.url,
++                "category": it.category,
++                "region": it.region,
++                "corroboration_sources": it.corroboration_sources,
++                "evidence": it.evidence_text(1500),
++            }
++            for it in items
++        ]
++        return json.dumps(
++            {
++                "channel": profile.get("channel_id"),
++                "event_memory_context": memory_context,
++                "items": evidence_list,
++            },
++            ensure_ascii=False,
++        )
++
++    def _parse_stage2_response(
++        self,
++        res: Dict[str, Any],
++        expected_ids: set,
++        channel_id: str,
++    ) -> Tuple[Dict[str, Dict[str, Any]], List[Dict[str, str]]]:
++        raw_items = res.get("items")
++        if not isinstance(raw_items, list):
++            logger.warning("[%s] Stage 2 response missing 'items' list", channel_id)
++            return {}, [{"id": "*", "reason": "invalid_items_structure"}]
++
++        valid_rows: Dict[str, Dict[str, Any]] = {}
++        anomalies: List[Dict[str, str]] = []
++        seen_in_resp = set()
++
++        for idx, row in enumerate(raw_items):
++            if not isinstance(row, dict):
++                anomalies.append({"id": f"idx:{idx}", "reason": "non_dict_row"})
++                logger.warning("[%s] Stage 2 row[%d] is not a dict", channel_id, idx)
++                continue
++            raw_id = row.get("id")
++            if not isinstance(raw_id, str) or not raw_id.strip():
++                anomalies.append({"id": f"idx:{idx}", "reason": "invalid_id_format"})
++                logger.warning("[%s] Stage 2 row[%d] has invalid id: %r", channel_id, idx, raw_id)
++                continue
++            item_id = raw_id.strip()
++            if item_id not in expected_ids:
++                anomalies.append({"id": item_id, "reason": "unknown_id"})
++                logger.warning("[%s] Stage 2 returned unknown id=%s", channel_id, item_id)
++                continue
++            if item_id in seen_in_resp:
++                anomalies.append({"id": item_id, "reason": "duplicate_id"})
++                logger.warning("[%s] Stage 2 returned duplicate id=%s", channel_id, item_id)
++                continue
++            seen_in_resp.add(item_id)
++            if not str(row.get("what_happened", "")).strip():
++                anomalies.append({"id": item_id, "reason": "empty_what_happened"})
++                logger.warning("[%s] Stage 2 item id=%s has empty what_happened", channel_id, item_id)
++                continue
++            valid_rows[item_id] = row
++
++        return valid_rows, anomalies
++
++    def generate_overview(
++        self,
++        items: List[NewsItem],
++        profile: Dict[str, Any],
++        mock: bool = False,
++    ) -> str:
++        """Generate daily_overview strictly from the final retained items."""
++        self.last_overview_used_fallback = False
++        if not items:
++            return ""
++        channel_id = str(profile.get("channel_id", "unknown"))
++        if mock:
++            return f"{profile.get('display_name', channel_id)} 测试预览共收录 {len(items)} 条重点条目。"
++
++        summary_items = [
++            {
++                "id": it.id,
++                "title": it.title,
++                "category": it.category,
++                "what_happened": it.what_happened[:220],
++            }
++            for it in items
++        ]
++        sys_prompt = (
++            "你是日报总编。请仅基于下面最终确认收录的条目，用 2-3 句话撰写今日概览。"
++            "严禁提及未在列表中的新闻或项目。严格输出 JSON：{\"daily_overview\": \"...\"}"
++        )
++        try:
++            res = self.client.chat_json(
++                system_prompt=sys_prompt,
++                user_prompt=json.dumps({"channel": channel_id, "items": summary_items}, ensure_ascii=False),
++                max_tokens=512,
++                temperature=0.2,
++            )
++            ov = str(res.get("daily_overview", "")).strip()
++            if ov:
++                return ov
++        except LLMError as exc:
++            logger.warning("[%s] Overview regeneration failed: %s", channel_id, exc)
++
++        self.last_overview_used_fallback = True
++        logger.warning("[%s] Using deterministic fallback for daily_overview (%d items)", channel_id, len(items))
++        clean_titles = [
++            (it.title or "").strip()[:40]
++            for it in items
++            if (it.title or "").strip()
++        ][:4]
++        if not clean_titles:
++            return f"今日共收录 {len(items)} 条重点动态。"
++        return f"今日共收录 {len(items)} 条重点动态，涵盖：{'；'.join(clean_titles)}。"
++
+     def analyze_items(
+         self,
+         items: List[NewsItem],
+         profile: Dict[str, Any],
+         memory_context: str,
+         mock: bool = False,
++        batch_size: int = 4,
+     ) -> Tuple[List[NewsItem], str]:
++        channel_id = str(profile.get("channel_id", "unknown"))
+         if not items:
++            self.last_stage2_report = {
++                "channel": channel_id,
++                "input_count": 0,
++                "succeeded": [],
++                "retried_recovered": [],
++                "failed": [],
++                "filtered": [],
++                "anomalies": [],
++                "overview_regenerated": False,
++            }
+             return [], ""
+ 
+         if mock:
+@@ -231,61 +389,136 @@ class SemanticEditor:
+                 it.impact_analysis = "（Mock 测试模式生成影响分析）"
+                 it.future_watch = "（Mock 测试模式生成后续关注点）"
+                 it.is_verified = True
++            self.last_stage2_report = {
++                "channel": channel_id,
++                "input_count": len(items),
++                "succeeded": [it.id for it in items],
++                "retried_recovered": [],
++                "failed": [],
++                "filtered": [],
++                "anomalies": [],
++                "overview_regenerated": False,
++            }
+             return items, f"{profile.get('display_name', 'Daily Briefing')} 测试预览共收录 {len(items)} 条重点条目。"
+ 
+         prompt_file = profile.get("prompts", {}).get("stage2", "")
+         system_prompt = load_prompt_text(prompt_file)
+-        evidence_list = [
+-            {
+-                "id": it.id,
+-                "title": it.title,
+-                "source": it.source_name,
+-                "published_at": it.published_at,
+-                "url": it.url,
+-                "category": it.category,
+-                "region": it.region,
+-                "corroboration_sources": it.corroboration_sources,
+-                "evidence": it.evidence_text(1500),
+-            }
+-            for it in items
+-        ]
+-        user_payload = {
+-            "channel": profile.get("channel_id"),
+-            "event_memory_context": memory_context,
+-            "items": evidence_list,
+-        }
+-        res = self.client.chat_json(
+-            system_prompt=system_prompt,
+-            user_prompt=json.dumps(user_payload, ensure_ascii=False),
+-            max_tokens=4096,
+-        )
+ 
+-        analyzed_map = {}
+-        for row in res.get("items") or []:
+-            if isinstance(row, dict) and row.get("id"):
+-                analyzed_map[str(row["id"])] = row
++        round1_ok_ids: set = set()
++        round2_ok_ids: set = set()
++        retry_failure_reasons: Dict[str, str] = {}
++        all_anomalies: List[Dict[str, str]] = []
++        analyzed_by_id: Dict[str, Dict[str, Any]] = {}
++        first_batch_overview = ""
++        batches = [items[i : i + max(1, batch_size)] for i in range(0, len(items), max(1, batch_size))]
++
++        # Round 1: batched analysis to stay well within output token budget
++        for b_idx, batch in enumerate(batches):
++            expected = {it.id for it in batch}
++            try:
++                res = self.client.chat_json(
++                    system_prompt=system_prompt,
++                    user_prompt=self._build_evidence_payload(batch, profile, memory_context),
++                    max_tokens=4096,
++                )
++                valid_rows, anomalies = self._parse_stage2_response(res, expected, channel_id)
++                all_anomalies.extend(anomalies)
++                if b_idx == 0:
++                    first_batch_overview = str(res.get("daily_overview", "")).strip()
++                for it in batch:
++                    if it.id in valid_rows:
++                        analyzed_by_id[it.id] = valid_rows[it.id]
++                        round1_ok_ids.add(it.id)
++                    else:
++                        logger.warning(
++                            "[%s] Stage 2 missing/invalid item in round 1: item_id=%s",
++                            channel_id,
++                            it.id,
++                        )
++            except LLMError as exc:
++                logger.error(
++                    "[%s] Stage 2 batch %d failed (%d items): %s",
++                    channel_id,
++                    b_idx,
++                    len(batch),
++                    exc,
++                )
++                all_anomalies.append({"id": f"batch:{b_idx}", "reason": f"llm_error:{exc}"})
+ 
++        # Round 2: targeted single-item retry ONLY for missing/failed items
++        missing_items = [it for it in items if it.id not in analyzed_by_id]
++        for it in missing_items:
++            try:
++                res = self.client.chat_json(
++                    system_prompt=system_prompt,
++                    user_prompt=self._build_evidence_payload([it], profile, memory_context),
++                    max_tokens=2048,
++                )
++                valid_rows, anomalies = self._parse_stage2_response(res, {it.id}, channel_id)
++                all_anomalies.extend(anomalies)
++                if it.id in valid_rows:
++                    analyzed_by_id[it.id] = valid_rows[it.id]
++                    round2_ok_ids.add(it.id)
++                    logger.info("[%s] Stage 2 targeted retry recovered item_id=%s", channel_id, it.id)
++                else:
++                    retry_failure_reasons[it.id] = "missing_after_retry"
++                    logger.error("[%s] Stage 2 failed after retry: item_id=%s reason=missing_after_retry", channel_id, it.id)
++            except LLMError as exc:
++                retry_failure_reasons[it.id] = f"retry_llm_error:{exc}"
++                logger.error("[%s] Stage 2 targeted retry error: item_id=%s error=%s", channel_id, it.id, exc)
++
++        # Final mutually-exclusive classification: len(succeeded) + len(retried_recovered) + len(failed) == len(items)
+         result: List[NewsItem] = []
++        succeeded_ids: List[str] = []
++        retried_ids: List[str] = []
++        failed_entries: List[Dict[str, str]] = []
++
+         for it in items:
+-            row = analyzed_map.get(it.id)
+-            if not row:
+-                continue
+-            if row.get("title_zh"):
+-                it.title = str(row["title_zh"]).strip()
+-            it.what_happened = str(row.get("what_happened", "")).strip()
+-            it.background_cause = str(row.get("background_cause", "")).strip()
+-            it.impact_analysis = str(row.get("impact_analysis", "")).strip()
+-            it.future_watch = str(row.get("future_watch", "")).strip()
+-            it.event_id = str(row.get("event_id", it.event_id or "")).strip()
+-            it.uncertainty_note = str(row.get("uncertainty_note", "")).strip()
+-            if isinstance(row.get("key_facts"), list):
+-                it.key_facts = [str(x) for x in row["key_facts"][:6]]
+-            if row.get("category"):
+-                it.category = str(row["category"]).strip()
+-            if row.get("region"):
+-                it.region = str(row["region"]).strip()
+-            it.is_verified = True
+-            result.append(it)
+-
+-        overview = str(res.get("daily_overview", "")).strip()
++            row = analyzed_by_id.get(it.id)
++            if row and self._apply_analyzed_row(it, row):
++                result.append(it)
++                if it.id in round1_ok_ids:
++                    succeeded_ids.append(it.id)
++                else:
++                    retried_ids.append(it.id)
++            else:
++                reason = retry_failure_reasons.get(it.id, "apply_failed" if row else "missing_or_invalid")
++                failed_entries.append({"id": it.id, "reason": reason})
++
++        # Only reuse single-batch overview if ALL input items succeeded in round 1 without any split/retry/loss
++        needs_overview_regen = (
++            len(batches) > 1
++            or bool(retried_ids)
++            or bool(failed_entries)
++            or not first_batch_overview
++            or len(result) != len(items)
++        )
++        self.last_overview_used_fallback = False
++        if not result:
++            overview = ""
++        elif needs_overview_regen:
++            overview = self.generate_overview(result, profile, mock=False)
++        else:
++            overview = first_batch_overview
++
++        self.last_stage2_report = {
++            "channel": channel_id,
++            "input_count": len(items),
++            "succeeded": succeeded_ids,
++            "retried_recovered": retried_ids,
++            "failed": failed_entries,
++            "filtered": [],
++            "anomalies": all_anomalies,
++            "overview_regenerated": bool(result and needs_overview_regen),
++            "overview_used_fallback": self.last_overview_used_fallback,
++        }
++        logger.info(
++            "[%s] Stage 2 summary: input=%d succeeded=%d retried=%d failed=%d overview_regen=%s",
++            channel_id,
++            len(items),
++            len(succeeded_ids),
++            len(retried_ids),
++            len(failed_entries),
++            bool(result and needs_overview_regen),
++        )
+         return result, overview
+diff --git a/core/net.py b/core/net.py
+index 7b83e97..f10662c 100644
+--- a/core/net.py
++++ b/core/net.py
+@@ -1,10 +1,14 @@
+ """SSRF-safe HTTP/HTTPS networking utilities with streaming decompression caps."""
+ 
+ import gzip
++import http.client
+ import ipaddress
+ import json
+ import logging
++import os
+ import socket
++import ssl
++import time
+ import urllib.error
+ import urllib.parse
+ import urllib.request
+@@ -26,6 +30,7 @@ DEFAULT_HEADERS = {
+ }
+ 
+ _CGNAT_NET = ipaddress.ip_network("100.64.0.0/10")
++_BLOCKED_HOSTNAMES = {"localhost", "localhost.localdomain", "ip6-localhost", "ip6-loopback"}
+ 
+ 
+ class SSRFBlockedError(ValueError):
+@@ -49,19 +54,63 @@ def _is_public_ip(ip_obj: ipaddress._BaseAddress) -> bool:
+     return True
+ 
+ 
+-def validate_public_url(url: str) -> str:
+-    """Validate URL scheme (http/https) and ensure DNS resolves only to public IPs."""
++def _load_configured_fake_ip_nets() -> tuple[ipaddress._BaseNetwork, ...]:
++    """Load explicitly configured proxy Fake-IP CIDRs from PROXY_FAKE_IP_RANGES."""
++    raw = os.getenv("PROXY_FAKE_IP_RANGES", "").strip()
++    if not raw:
++        return ()
++    nets = []
++    for part in raw.split(","):
++        cidr = part.strip()
++        if not cidr:
++            continue
++        try:
++            nets.append(ipaddress.ip_network(cidr, strict=False))
++        except ValueError as exc:
++            logger.warning("Ignoring invalid PROXY_FAKE_IP_RANGES entry %r: %s", cidr, exc)
++    return tuple(nets)
++
++
++def _is_configured_fake_ip(ip_obj: ipaddress._BaseAddress) -> bool:
++    for net in _load_configured_fake_ip_nets():
++        if ip_obj.version == net.version and ip_obj in net:
++            return True
++    return False
++
++
++def validate_public_url(url: str, via_proxy: bool = False) -> str:
++    """Validate URL scheme, host, port, and DNS resolution with fail-closed SSRF protection.
++
++    Security boundary note:
++    - Both direct and proxy modes strictly block non-http(s) schemes, internal hostnames,
++      invalid ports, non-public IP literals, and DNS failures/empty results (fail-closed).
++    - Non-public resolved IPs are ALWAYS blocked unless `via_proxy=True` AND the IP falls
++      within an explicitly configured `PROXY_FAKE_IP_RANGES` CIDR verified against the
++      local proxy setup. Special-purpose IPv6 ranges (such as 2001::/32) are NEVER
++      whitelisted by default.
++    - Note: local DNS validation cannot verify the remote proxy server's own egress DNS;
++      the proxy itself must enforce egress ACLs if reachable from untrusted callers.
++    """
+     if not url or not isinstance(url, str):
+         raise SSRFBlockedError("Empty URL")
+     parsed = urllib.parse.urlparse(url.strip())
+     scheme = (parsed.scheme or "").lower()
+     if scheme not in ("http", "https"):
+         raise SSRFBlockedError(f"Disallowed URL scheme: {scheme!r}")
+-    hostname = parsed.hostname
++    hostname = (parsed.hostname or "").strip().lower()
+     if not hostname:
+         raise SSRFBlockedError(f"Missing hostname in URL: {url!r}")
++    if hostname in _BLOCKED_HOSTNAMES or hostname.endswith((".local", ".internal", ".localhost")):
++        raise SSRFBlockedError(f"Blocked internal hostname: {hostname}")
++
++    try:
++        port = parsed.port or (443 if scheme == "https" else 80)
++        if not (1 <= port <= 65535):
++            raise SSRFBlockedError(f"Invalid port: {port}")
++    except ValueError as exc:
++        raise SSRFBlockedError(f"Invalid port in URL {url!r}: {exc}") from exc
+ 
+-    # Direct IP literal check first
++    # Direct IP literal check (never bypassed, even via proxy)
+     try:
+         ip_literal = ipaddress.ip_address(hostname)
+         if not _is_public_ip(ip_literal):
+@@ -70,7 +119,6 @@ def validate_public_url(url: str) -> str:
+     except ValueError:
+         pass
+ 
+-    port = parsed.port or (443 if scheme == "https" else 80)
+     try:
+         addr_info = socket.getaddrinfo(hostname, port, type=socket.SOCK_STREAM)
+     except socket.gaierror as exc:
+@@ -86,6 +134,13 @@ def validate_public_url(url: str) -> str:
+         except ValueError as exc:
+             raise SSRFBlockedError(f"Invalid resolved IP {ip_str!r}") from exc
+         if not _is_public_ip(ip_obj):
++            if via_proxy and _is_configured_fake_ip(ip_obj):
++                logger.debug(
++                    "Allowing explicitly configured proxy Fake-IP %s for %s",
++                    ip_str,
++                    hostname,
++                )
++                continue
+             raise SSRFBlockedError(
+                 f"Blocked non-public resolved IP {ip_str} for host {hostname}"
+             )
+@@ -93,15 +148,19 @@ def validate_public_url(url: str) -> str:
+ 
+ 
+ class _SafeRedirectHandler(urllib.request.HTTPRedirectHandler):
+-    """Re-validate every redirect target against SSRF rules before following."""
++    """Re-validate every redirect target against SSRF rules and cap hops."""
++
++    max_repeats = 4
++    max_redirections = 5
+ 
+-    def __init__(self, validate_ssrf: bool = True):
++    def __init__(self, validate_ssrf: bool = True, via_proxy: bool = False):
+         self.validate_ssrf = validate_ssrf
++        self.via_proxy = via_proxy
+ 
+     def redirect_request(self, req, fp, code, msg, headers, newurl):
+         resolved = urllib.parse.urljoin(req.full_url, newurl)
+         if self.validate_ssrf:
+-            validate_public_url(resolved)
++            validate_public_url(resolved, via_proxy=self.via_proxy)
+         return super().redirect_request(req, fp, code, msg, headers, resolved)
+ 
+ 
+@@ -146,6 +205,21 @@ def _decompress_limited(raw: bytes, encoding: str, max_decompressed_bytes: int)
+         raise
+ 
+ 
++def _is_transient_network_error(exc: Exception) -> bool:
++    if isinstance(exc, (SSRFBlockedError, ValueError, urllib.error.HTTPError)):
++        return False
++    return isinstance(
++        exc,
++        (
++            urllib.error.URLError,
++            TimeoutError,
++            ssl.SSLError,
++            http.client.IncompleteRead,
++            ConnectionError,
++        ),
++    )
++
++
+ def fetch_url(
+     url: str,
+     headers: Optional[Dict[str, str]] = None,
+@@ -154,39 +228,55 @@ def fetch_url(
+     max_bytes: int = 2 * 1024 * 1024,
+     max_decompressed_bytes: int = 4 * 1024 * 1024,
+     validate_ssrf: bool = True,
++    retries: int = 1,
+ ) -> bytes:
+-    """Fetch URL bytes with SSRF protection, optional proxy, and byte/decompression caps."""
++    """Fetch URL bytes with SSRF protection, optional proxy, transient retry, and byte caps."""
++    proxy_url = get_proxy_url() if use_proxy else ""
++    via_proxy = bool(use_proxy and proxy_url)
++
+     if validate_ssrf:
+-        validate_public_url(url)
++        validate_public_url(url, via_proxy=via_proxy)
+ 
+     merged_headers = dict(DEFAULT_HEADERS)
+     if headers:
+         merged_headers.update(headers)
+ 
+-    handlers = [_SafeRedirectHandler(validate_ssrf=validate_ssrf)]
+-    proxy_url = get_proxy_url() if use_proxy else ""
+-    if use_proxy and proxy_url:
++    handlers = [_SafeRedirectHandler(validate_ssrf=validate_ssrf, via_proxy=via_proxy)]
++    if via_proxy:
+         handlers.append(urllib.request.ProxyHandler({"http": proxy_url, "https": proxy_url}))
+     else:
+         handlers.append(urllib.request.ProxyHandler({}))
+ 
+     opener = urllib.request.build_opener(*handlers)
+-    req = urllib.request.Request(url, headers=merged_headers)
+-
+-    with opener.open(req, timeout=timeout) as resp:
+-        chunks = []
+-        total = 0
+-        while True:
+-            chunk = resp.read(65536)
+-            if not chunk:
+-                break
+-            total += len(chunk)
+-            if total > max_bytes:
+-                raise ValueError(f"Response exceeded max_bytes ({max_bytes}) for {url}")
+-            chunks.append(chunk)
+-        raw = b"".join(chunks)
+-        encoding = resp.headers.get("Content-Encoding", "")
+-        return _decompress_limited(raw, encoding, max_decompressed_bytes)
++    max_attempts = max(1, int(retries) + 1)
++    last_exc: Optional[Exception] = None
++
++    for attempt in range(max_attempts):
++        req = urllib.request.Request(url, headers=merged_headers)
++        try:
++            with opener.open(req, timeout=timeout) as resp:
++                chunks = []
++                total = 0
++                while True:
++                    chunk = resp.read(65536)
++                    if not chunk:
++                        break
++                    total += len(chunk)
++                    if total > max_bytes:
++                        raise ValueError(f"Response exceeded max_bytes ({max_bytes}) for {url}")
++                    chunks.append(chunk)
++                raw = b"".join(chunks)
++                encoding = resp.headers.get("Content-Encoding", "")
++                return _decompress_limited(raw, encoding, max_decompressed_bytes)
++        except Exception as exc:
++            last_exc = exc
++            if attempt + 1 >= max_attempts or not _is_transient_network_error(exc):
++                raise
++            logger.debug("Transient network error (%s) for %s; retrying (%d/%d)", exc, url, attempt + 1, max_attempts)
++            time.sleep(0.5 * (attempt + 1))
++
++    assert last_exc is not None
++    raise last_exc
+ 
+ 
+ def fetch_text(
+diff --git a/core/pool.py b/core/pool.py
+new file mode 100644
+index 0000000..ad29c30
+--- /dev/null
++++ b/core/pool.py
+@@ -0,0 +1,97 @@
++"""Source-aware candidate pool allocation replacing length-biased global truncation."""
++
++from collections import defaultdict
++from typing import Any, Dict, List, Tuple
++
++from core.models import NewsItem
++from core.time_utils import parse_datetime
++
++
++def _item_sort_key(item: NewsItem) -> Tuple[int, float, int, str]:
++    dt = parse_datetime(item.published_at)
++    ts = dt.timestamp() if dt is not None else 0.0
++    corroborated = len(item.corroboration_sources or [])
++    return (
++        int(item.source_tier),
++        -ts,
++        -corroborated,
++        item.id,
++    )
++
++
++def build_candidate_pool(
++    items: List[NewsItem],
++    profile: Dict[str, Any],
++) -> Tuple[List[NewsItem], Dict[str, Any]]:
++    """Allocate candidate pool across sources with per-source floor, cap, and dynamic fill."""
++    pool_size = int(profile.get("candidate_pool_size", 40))
++    if pool_size <= 0 or not items:
++        return [], {"pool_size": pool_size, "input_count": len(items), "output_count": 0, "by_source": {}}
++
++    pool_cfg = profile.get("pool_config", {})
++    min_per_source = int(pool_cfg.get("min_per_source", 3))
++    max_source_share = float(pool_cfg.get("max_source_share", 0.55))
++    default_max_cap = max(min_per_source, int(pool_size * max_source_share))
++    source_caps: Dict[str, int] = {
++        str(k): int(v) for k, v in (pool_cfg.get("source_caps") or {}).items()
++    }
++
++    buckets: Dict[str, List[NewsItem]] = defaultdict(list)
++    for it in items:
++        buckets[it.source_name or "unknown"].append(it)
++
++    for src in buckets:
++        buckets[src].sort(key=_item_sort_key)
++
++    # Order sources deterministically: best (lowest) tier first, then source name
++    ordered_sources = sorted(
++        buckets.keys(),
++        key=lambda s: (min(int(x.source_tier) for x in buckets[s]), s),
++    )
++
++    selected: List[NewsItem] = []
++    selected_counts: Dict[str, int] = {s: 0 for s in ordered_sources}
++    cursors: Dict[str, int] = {s: 0 for s in ordered_sources}
++
++    def _cap_for(src: str) -> int:
++        return source_caps.get(src, default_max_cap)
++
++    # Pass 1: guaranteed floor per source (round-robin up to min_per_source)
++    for _ in range(min_per_source):
++        for src in ordered_sources:
++            if len(selected) >= pool_size:
++                break
++            if selected_counts[src] >= _cap_for(src):
++                continue
++            idx = cursors[src]
++            if idx < len(buckets[src]):
++                selected.append(buckets[src][idx])
++                cursors[src] = idx + 1
++                selected_counts[src] += 1
++        if len(selected) >= pool_size:
++            break
++
++    # Pass 2: dynamic round-robin fill respecting per-source caps
++    while len(selected) < pool_size:
++        progressed = False
++        for src in ordered_sources:
++            if len(selected) >= pool_size:
++                break
++            if selected_counts[src] >= _cap_for(src):
++                continue
++            idx = cursors[src]
++            if idx < len(buckets[src]):
++                selected.append(buckets[src][idx])
++                cursors[src] = idx + 1
++                selected_counts[src] += 1
++                progressed = True
++        if not progressed:
++            break
++
++    report = {
++        "pool_size": pool_size,
++        "input_count": len(items),
++        "output_count": len(selected),
++        "by_source": {k: v for k, v in selected_counts.items() if v > 0},
++    }
++    return selected, report
+diff --git a/profiles/ai.json b/profiles/ai.json
+index 5a17ff4..8a54bac 100644
+--- a/profiles/ai.json
++++ b/profiles/ai.json
+@@ -5,8 +5,15 @@
+   "accent_color": "#0f766e",
+   "enabled": true,
+   "window_hours": 48,
+-  "target_count": 10,
+-  "candidate_pool_size": 30,
++  "target_count": 8,
++  "candidate_pool_size": 40,
++  "pool_config": {
++    "min_per_source": 4,
++    "max_source_share": 0.45,
++    "source_caps": {
++      "arXiv cs.AI/CL": 6
++    }
++  },
+   "enable_full_text": true,
+   "soft_caps": {
+     "max_per_source": 4,
+@@ -15,10 +22,10 @@
+     "min_summary_chars": 20
+   },
+   "focus_topics": [
+-    "AI Agent 框架与协议（LangGraph / MCP / Spring AI）",
++    "AI Agent 框架、Coding Agent 与 MCP 协议（LangGraph / MCP / Spring AI）",
++    "大模型发布、能力评测与 RAG 架构实践",
+     "大模型推理优化与本地部署（vLLM / Ollama）",
+-    "AI 评测、可观测性与工程质量（Langfuse / Phoenix / Ragas）",
+-    "官方模型与前沿研究发布"
++    "AI 评测、可观测性与工程质量（Langfuse / Phoenix / Ragas）"
+   ],
+   "prompts": {
+     "stage1": "ai_stage1.txt",
+diff --git a/profiles/global.json b/profiles/global.json
+index dcb4fc6..47ae1ca 100644
+--- a/profiles/global.json
++++ b/profiles/global.json
+@@ -5,8 +5,12 @@
+   "accent_color": "#1e3a8a",
+   "enabled": true,
+   "window_hours": 36,
+-  "target_count": 10,
+-  "candidate_pool_size": 30,
++  "target_count": 8,
++  "candidate_pool_size": 40,
++  "pool_config": {
++    "min_per_source": 5,
++    "max_source_share": 0.55
++  },
+   "enable_full_text": true,
+   "soft_caps": {
+     "max_per_source": 4,
+@@ -17,6 +21,7 @@
+   "focus_topics": [
+     "全球央行货币政策与宏观经济",
+     "重大地缘政治与国际外交突破",
++    "亚太及中日经贸与外交动向",
+     "能源、大宗商品与供应链冲击",
+     "主权监管与全球科技/金融秩序"
+   ],
+@@ -32,18 +37,16 @@
+       "max_items": 60,
+       "use_proxy": false
+     },
+-    "sina_finance": {
++    "chinanews_world": {
+       "enabled": true,
+-      "tier": 2,
+-      "max_pages": 4,
+-      "max_items": 40,
++      "tier": 1,
++      "max_items": 25,
+       "use_proxy": false
+     },
+-    "sina_world": {
++    "chinanews_finance": {
+       "enabled": true,
+       "tier": 2,
+-      "max_pages": 4,
+-      "max_items": 40,
++      "max_items": 25,
+       "use_proxy": false
+     },
+     "un_news": {
+@@ -56,7 +59,21 @@
+       "enabled": true,
+       "tier": 2,
+       "max_items": 25,
+-      "use_proxy": true
++      "use_proxy": false
++    },
++    "sina_finance": {
++      "enabled": false,
++      "tier": 2,
++      "max_pages": 4,
++      "max_items": 40,
++      "use_proxy": false
++    },
++    "sina_world": {
++      "enabled": false,
++      "tier": 2,
++      "max_pages": 4,
++      "max_items": 40,
++      "use_proxy": false
+     }
+   }
+ }
+diff --git a/run.py b/run.py
+index 16bb8dd..b92a879 100644
+--- a/run.py
++++ b/run.py
+@@ -19,6 +19,7 @@ from core.fetcher import FullTextFetcher
+ from core.llm import LLMError, SemanticEditor
+ from core.memory import EventMemory
+ from core.models import NewsItem
++from core.pool import build_candidate_pool
+ from core.qa import QualityGate
+ from core.sender import BriefingRenderer, EmailSender, save_html_archive
+ from core.state import SendJournalManager, StateManager
+@@ -99,9 +100,16 @@ def run_channel(
+ 
+     unseen = state_mgr.filter_unseen(raw_items)
+     deduped = deduplicate_items(unseen)
+-    deduped.sort(key=lambda x: (x.source_tier, -(len(x.content or ""))))
+-    pool_size = int(profile.get("candidate_pool_size", 30))
+-    candidates = deduped[:pool_size]
++    candidates, pool_report = build_candidate_pool(deduped, profile)
++    logger.info(
++        "[%s] Funnel: raw=%d unseen=%d deduped=%d pool=%d sources=%s",
++        channel_id,
++        len(raw_items),
++        len(unseen),
++        len(deduped),
++        len(candidates),
++        pool_report.get("by_source", {}),
++    )
+ 
+     memory_ctx = memory.format_context()
+     editor = SemanticEditor()
+@@ -120,6 +128,11 @@ def run_channel(
+             for src_key, src_cfg in profile.get("sources", {}).items()
+             if isinstance(src_cfg, dict) and src_cfg.get("use_proxy")
+         }
++        proxy_sources.update(
++            feed.get("name", feed.get("id", ""))
++            for feed in profile.get("rss_feeds", [])
++            if isinstance(feed, dict) and feed.get("use_proxy") and (feed.get("name") or feed.get("id"))
++        )
+         fetcher = FullTextFetcher(proxy_sources=proxy_sources)
+         fetcher.enrich_items(selected)
+ 
+@@ -131,9 +144,24 @@ def run_channel(
+         logger.error("[%s] Stage 2 LLM failed: %s", channel_id, exc)
+         return {"channel": channel_id, "status": "llm_stage2_failed", "error": str(exc)}
+ 
++    stage2_report = dict(getattr(editor, "last_stage2_report", {}))
++    if selected and not analyzed:
++        logger.error("[%s] Stage 2 returned 0 valid items; aborting send.", channel_id)
++        return {
++            "channel": channel_id,
++            "status": "llm_stage2_all_failed",
++            "stage2_report": stage2_report,
++        }
++
+     qa_gate = QualityGate()
+     passed, qa_report = qa_gate.evaluate(analyzed, profile)
+ 
++    if qa_report.get("rejected"):
++        stage2_report["filtered"] = qa_report["rejected"]
++        if passed:
++            daily_overview = editor.generate_overview(passed, profile, mock=mock)
++            stage2_report["overview_regenerated"] = True
++
+     if not passed:
+         logger.warning("[%s] No items passed QualityGate; aborting send.", channel_id)
+         return {
+@@ -168,8 +196,10 @@ def run_channel(
+             "draft_file": draft_filename,
+             "draft_path": draft_path,
+             "source_health": source_health,
+-            "qa_report": qa_report,
++            "pool_report": pool_report,
+             "stage1_meta": stage1_meta,
++            "stage2_report": stage2_report,
++            "qa_report": qa_report,
+         }
+ 
+     item_ids = [it.id for it in passed]
+diff --git a/tests/test_pool_allocation.py b/tests/test_pool_allocation.py
+new file mode 100644
+index 0000000..94caa2d
+--- /dev/null
++++ b/tests/test_pool_allocation.py
+@@ -0,0 +1,140 @@
++"""Sprint 2 tests: source-aware candidate pool allocation & GitHub per-repo release dedup."""
++
++import unittest
++from collections import Counter
++
++from channels.ai_engineering import _select_repo_releases
++from core.dedup import deduplicate_items
++from core.models import NewsItem
++from core.pool import build_candidate_pool
++
++
++class TestPoolAllocation(unittest.TestCase):
++    def test_short_high_value_source_not_starved_by_long_volume_source(self):
++        items = []
++        # High-volume long-text source (25 items, 1000 chars each)
++        for i in range(25):
++            items.append(
++                NewsItem(
++                    id=f"wscn_{i:02d}",
++                    title=f"WSCN Headline {i}",
++                    content="A" * 1000,
++                    url=f"https://wscn.example.com/{i}",
++                    source_name="华尔街见闻",
++                    source_tier=1,
++                    published_at=f"2026-11-21T12:{i:02d}:00+08:00",
++                )
++            )
++        # Low-volume short-text authoritative source (5 items, 60 chars each)
++        for i in range(5):
++            items.append(
++                NewsItem(
++                    id=f"un_{i:02d}",
++                    title=f"UN Resolution {i}",
++                    content="Short official summary",
++                    url=f"https://un.example.org/{i}",
++                    source_name="联合国新闻",
++                    source_tier=1,
++                    published_at=f"2026-11-21T10:{i:02d}:00+08:00",
++                )
++            )
++        # Medium-volume Tier 2 source (6 items)
++        for i in range(6):
++            items.append(
++                NewsItem(
++                    id=f"kyodo_{i:02d}",
++                    title=f"Kyodo Report {i}",
++                    content="Medium summary text",
++                    url=f"https://kyodo.example.net/{i}",
++                    source_name="共同社",
++                    source_tier=2,
++                    published_at=f"2026-11-21T09:{i:02d}:00+08:00",
++                )
++            )
++
++        profile = {
++            "candidate_pool_size": 20,
++            "pool_config": {"min_per_source": 3, "max_source_share": 0.55},
++        }
++        pool, report = build_candidate_pool(items, profile)
++        counts = Counter(x.source_name for x in pool)
++
++        self.assertLessEqual(len(pool), 20)
++        # Short UN News must get all 5 or at least min_per_source=3
++        self.assertGreaterEqual(counts["联合国新闻"], 3)
++        # Kyodo must get at least min_per_source=3
++        self.assertGreaterEqual(counts["共同社"], 3)
++        # WSCN capped at int(20 * 0.55) = 11
++        self.assertLessEqual(counts["华尔街见闻"], 11)
++        # Deterministic output on second call
++        pool2, _ = build_candidate_pool(items, profile)
++        self.assertEqual([x.id for x in pool], [x.id for x in pool2])
++
++    def test_dynamic_fill_uses_remaining_budget_when_other_sources_small(self):
++        items = [
++            NewsItem(id=f"s1_{i}", title=f"S1 {i}", content="x", url=f"https://a.com/{i}", source_name="S1", source_tier=1)
++            for i in range(15)
++        ] + [
++            NewsItem(id="s2_0", title="S2 0", content="y", url="https://b.com/0", source_name="S2", source_tier=1)
++        ]
++        profile = {"candidate_pool_size": 10, "pool_config": {"min_per_source": 2, "max_source_share": 0.9}}
++        pool, _ = build_candidate_pool(items, profile)
++        self.assertEqual(len(pool), 10)
++        counts = Counter(x.source_name for x in pool)
++        self.assertEqual(counts["S2"], 1)
++        self.assertEqual(counts["S1"], 9)
++
++    def test_cross_source_duplicates_merged_before_pool_allocation(self):
++        items = [
++            NewsItem(id="a1", title="Federal Reserve cuts interest rates by 25 bps", content="short", url="https://a.com/1", source_name="SourceA", source_tier=1),
++            NewsItem(id="b1", title="Federal Reserve cuts interest rates by 25 bps today", content="longer body text", url="https://b.com/1", source_name="SourceB", source_tier=2),
++        ]
++        deduped = deduplicate_items(items)
++        self.assertEqual(len(deduped), 1)
++        self.assertEqual(deduped[0].source_name, "SourceA")
++        self.assertIn("SourceB", deduped[0].corroboration_sources)
++
++    def test_github_per_repo_release_dedup_keeps_latest_feature_and_security_and_handles_invalid_dates(self):
++        latest = NewsItem(
++            id="r1",
++            title="spring-ai 发布 v2.1.0",
++            content="Normal feature release",
++            url="https://github.com/spring-projects/spring-ai/releases/tag/v2.1.0",
++            source_name="GitHub Releases",
++            published_at="2026-11-21T10:00:00+08:00",
++        )
++        older_trivial_patch = NewsItem(
++            id="r2",
++            title="spring-ai 发布 v2.0.3",
++            content="Bump version and fix typo",
++            url="https://github.com/spring-projects/spring-ai/releases/tag/v2.0.3",
++            source_name="GitHub Releases",
++            published_at="2026-11-20T10:00:00+08:00",
++        )
++        older_feature = NewsItem(
++            id="r3",
++            title="spring-ai 发布 v2.0.0",
++            content="Major feat: add MCP client architecture and memory support",
++            url="https://github.com/spring-projects/spring-ai/releases/tag/v2.0.0",
++            source_name="GitHub Releases",
++            published_at="2026-11-19T10:00:00+08:00",
++        )
++        older_security = NewsItem(
++            id="r4",
++            title="spring-ai 发布 v1.9.9",
++            content="Critical security advisory for CVE-2026-1234",
++            url="https://github.com/spring-projects/spring-ai/releases/tag/v1.9.9",
++            source_name="GitHub Releases",
++            published_at="not-a-valid-date",
++        )
++        # With max_per_repo=2, keeps latest (r1) + substantive feature (r3), skips trivial patch (r2), caps at 2
++        kept = _select_repo_releases([older_trivial_patch, latest, older_feature, older_security], max_per_repo=2)
++        self.assertEqual([x.id for x in kept], ["r1", "r3"])
++
++        # Invalid date alone does not crash sorting and still keeps latest valid item first
++        kept_with_sec = _select_repo_releases([older_security, latest], max_per_repo=2)
++        self.assertEqual([x.id for x in kept_with_sec], ["r1", "r4"])
++
++
++if __name__ == "__main__":
++    unittest.main()
+diff --git a/tests/test_sources_sprint3.py b/tests/test_sources_sprint3.py
+new file mode 100644
+index 0000000..c898303
+--- /dev/null
++++ b/tests/test_sources_sprint3.py
+@@ -0,0 +1,204 @@
++"""Sprint 3 tests: SSRF proxy boundaries, transient retries, and Hacker News / source fixes."""
++
++import ssl
++import unittest
++import urllib.error
++import urllib.request
++from io import BytesIO
++from unittest.mock import MagicMock, patch
++
++from channels.ai_engineering import _fetch_hn_ai, build_hn_algolia_url
++from core.net import SSRFBlockedError, _SafeRedirectHandler, fetch_url, validate_public_url
++
++
++class TestNetProxyAndRetry(unittest.TestCase):
++    @patch("core.net.socket.getaddrinfo")
++    def test_direct_allows_http_and_https_public_domains(self, mock_dns):
++        mock_dns.return_value = [(2, 1, 6, "", ("93.184.216.34", 443))]
++        self.assertEqual(validate_public_url("https://example.com/a", via_proxy=False), "https://example.com/a")
++        self.assertEqual(validate_public_url("http://example.com/b", via_proxy=False), "http://example.com/b")
++
++    def test_blocks_private_ipv4_ipv6_loopback_and_reserved_literals_even_via_proxy(self):
++        blocked = [
++            "http://127.0.0.1/admin",
++            "http://10.0.0.1/",
++            "http://172.16.0.5/",
++            "http://192.168.1.1/",
++            "http://169.254.169.254/latest/meta-data/",
++            "http://100.100.100.200/latest/meta-data/",
++            "http://[::1]/",
++            "http://[fd00::1]/",
++            "http://[fe80::1]/",
++            "http://localhost/admin",
++            "http://metadata.google.internal/",
++        ]
++        for url in blocked:
++            for via_proxy in (False, True):
++                with self.assertRaises(SSRFBlockedError, msg=f"{url} via_proxy={via_proxy}"):
++                    validate_public_url(url, via_proxy=via_proxy)
++
++    @patch("core.net.socket.getaddrinfo")
++    def test_fail_closed_ssrf_proxy_fake_ip_mixed_dns_and_special_ipv6(self, mock_dns):
++        import os
++        import socket
++
++        # 1. Special-purpose IPv6 (2001::/32) MUST be blocked by default even when via_proxy=True
++        mock_dns.return_value = [(10, 1, 6, "", ("2001::6ca0:a63d", 443, 0, 0))]
++        for vp in (False, True):
++            with self.assertRaises(SSRFBlockedError):
++                validate_public_url("https://huggingface.co/blog/feed.xml", via_proxy=vp)
++
++        # 2. Only explicitly configured PROXY_FAKE_IP_RANGES are recognized as Fake-IP when via_proxy=True
++        os.environ["PROXY_FAKE_IP_RANGES"] = "198.18.0.0/15"
++        try:
++            mock_dns.return_value = [(2, 1, 6, "", ("198.18.0.55", 443))]
++            self.assertEqual(
++                validate_public_url("https://huggingface.co/blog/feed.xml", via_proxy=True),
++                "https://huggingface.co/blog/feed.xml",
++            )
++            with self.assertRaises(SSRFBlockedError):
++                validate_public_url("https://huggingface.co/blog/feed.xml", via_proxy=False)
++            # Non-fake-ip special IPv6 is STILL blocked even with PROXY_FAKE_IP_RANGES set
++            mock_dns.return_value = [(10, 1, 6, "", ("2001::6ca0:a63d", 443, 0, 0))]
++            with self.assertRaises(SSRFBlockedError):
++                validate_public_url("https://huggingface.co/blog/feed.xml", via_proxy=True)
++        finally:
++            os.environ.pop("PROXY_FAKE_IP_RANGES", None)
++
++        # 3. Mixed public + non-public DNS results MUST be blocked
++        mock_dns.return_value = [
++            (2, 1, 6, "", ("93.184.216.34", 443)),
++            (2, 1, 6, "", ("10.0.0.5", 443)),
++        ]
++        for vp in (False, True):
++            with self.assertRaises(SSRFBlockedError):
++                validate_public_url("https://dual.example.com/", via_proxy=vp)
++
++        # 4. DNS failure or empty DNS result MUST fail closed in both direct and proxy modes
++        mock_dns.side_effect = socket.gaierror("Name not resolved")
++        for vp in (False, True):
++            with self.assertRaises(SSRFBlockedError):
++                validate_public_url("https://unresolved.example.com/", via_proxy=vp)
++
++        mock_dns.side_effect = None
++        mock_dns.return_value = []
++        for vp in (False, True):
++            with self.assertRaises(SSRFBlockedError):
++                validate_public_url("https://empty.example.com/", via_proxy=vp)
++
++    def test_redirect_handler_blocks_all_private_and_ipv6_targets(self):
++        for vp in (False, True):
++            handler = _SafeRedirectHandler(validate_ssrf=True, via_proxy=vp)
++            req = urllib.request.Request("https://example.com/1")
++            for target in (
++                "http://127.0.0.1/admin",
++                "http://10.0.0.1/secret",
++                "http://192.168.1.1/",
++                "http://[::1]/",
++                "http://[fe80::1]/",
++                "http://169.254.169.254/latest",
++                "file:///etc/passwd",
++            ):
++                with self.assertRaises(SSRFBlockedError, msg=f"{target} via_proxy={vp}"):
++                    handler.redirect_request(req, None, 302, "Found", {}, target)
++
++    @patch("core.net.validate_public_url", return_value="https://blog.google/rss/")
++    @patch("core.net.urllib.request.build_opener")
++    def test_transient_ssl_error_retries_then_succeeds_while_http_404_does_not_retry(self, mock_opener_fn, _):
++        resp_ok = MagicMock()
++        resp_ok.__enter__.return_value = resp_ok
++        resp_ok.read.side_effect = [b"<rss></rss>", b""]
++        resp_ok.headers = {}
++
++        opener = MagicMock()
++        opener.open.side_effect = [ssl.SSLEOFError("EOF occurred"), resp_ok]
++        mock_opener_fn.return_value = opener
++
++        data = fetch_url("https://blog.google/rss/", retries=1)
++        self.assertEqual(data, b"<rss></rss>")
++        self.assertEqual(opener.open.call_count, 2)
++
++        # HTTP 404 must NOT retry
++        opener.open.reset_mock()
++        opener.open.side_effect = urllib.error.HTTPError(
++            "https://blog.google/rss/", 404, "Not Found", {}, BytesIO(b"")
++        )
++        with self.assertRaises(urllib.error.HTTPError):
++            fetch_url("https://blog.google/rss/", retries=2)
++        self.assertEqual(opener.open.call_count, 1)
++
++
++class TestHackerNewsFix(unittest.TestCase):
++    def test_hn_algolia_url_contains_numeric_timestamp_filter(self):
++        url = build_hn_algolia_url(window_hours=48, min_points=15, hits_per_page=50)
++        self.assertIn("tags=story", url)
++        self.assertIn("numericFilters=created_at_i", url)
++        self.assertIn("points%3E15", url)
++
++    @patch("channels.ai_engineering.fetch_json")
++    def test_hn_multi_query_dedup_body_relevance_low_point_recall_and_window(self, mock_fetch):
++        from core.time_utils import now_shanghai
++        recent_iso = now_shanghai().isoformat()
++        mock_fetch.side_effect = [
++            # Query 1 (high-point stories): one unrelated bread post, one old post, one duplicate ID
++            {
++                "hits": [
++                    {"objectID": "1", "title": "ClawDOS: An AI coding agent for DOS", "url": "https://a.com/1", "points": 56, "num_comments": 12, "created_at": recent_iso},
++                    {"objectID": "2", "title": "Best sourdough bread recipe", "url": "https://a.com/2", "points": 120, "num_comments": 40, "created_at": recent_iso},
++                    {"objectID": "3", "title": "Old LLM post from 2025", "url": "https://a.com/3", "points": 90, "num_comments": 10, "created_at": "2025-01-01T00:00:00Z"},
++                ]
++            },
++            # Query 2 (low-point AI query): duplicate objectID=1 + low-point title-neutral body-relevant item
++            {
++                "hits": [
++                    {"objectID": "1", "title": "ClawDOS: An AI coding agent for DOS", "url": "https://a.com/1", "points": 56, "num_comments": 12, "created_at": recent_iso},
++                    {"objectID": "4", "title": "Show HN: Fast local server", "story_text": "Built an open-source MCP and LLM agent runner", "url": "https://a.com/4", "points": 5, "num_comments": 3, "created_at": recent_iso},
++                ]
++            },
++            # Query 3: empty
++            {"hits": []},
++        ]
++        items = _fetch_hn_ai({"max_items": 20, "tier": 2}, window_hours=48)
++        self.assertEqual(len(items), 2)
++        self.assertEqual([x.raw_data["objectID"] for x in items], ["1", "4"])
++
++        # Empty valid responses return []
++        mock_fetch.side_effect = None
++        mock_fetch.return_value = {"hits": []}
++        self.assertEqual(_fetch_hn_ai({"max_items": 20, "tier": 2}, window_hours=48), [])
++
++        # All queries failing propagates exception so source_health marks error
++        mock_fetch.side_effect = RuntimeError("timeout")
++        with self.assertRaises(RuntimeError):
++            _fetch_hn_ai({"max_items": 20, "tier": 2}, window_hours=48)
++
++    def test_rss_content_encoded_extracted_when_description_missing(self):
++        from channels.ai_engineering import _parse_feed_entries
++        from core.time_utils import now_shanghai
++
++        pub_rfc = now_shanghai().strftime("%a, %d %b %Y %H:%M:%S %z")
++        xml_sample = f"""<?xml version="1.0" encoding="UTF-8"?>
++        <rss xmlns:content="http://purl.org/rss/1.0/modules/content/" version="2.0">
++          <channel>
++            <item>
++              <title>Spring AI 2.1.0 GA</title>
++              <link>https://spring.io/blog/2026/11/20/spring-ai-2-1-0</link>
++              <pubDate>{pub_rfc}</pubDate>
++              <content:encoded>&lt;p&gt;Spring AI 2.1.0 adds MCP 2026-07-28 support.&lt;/p&gt;</content:encoded>
++            </item>
++          </channel>
++        </rss>"""
++        parsed = _parse_feed_entries(
++            xml_sample,
++            source_name="Spring Releases",
++            category="框架与工具发布",
++            tier=1,
++            window_hours=48,
++            max_items=5,
++        )
++        self.assertEqual(len(parsed), 1)
++        self.assertIn("MCP 2026-07-28", parsed[0].content)
++
++
++if __name__ == "__main__":
++    unittest.main()
+diff --git a/tests/test_stage2_integrity.py b/tests/test_stage2_integrity.py
+new file mode 100644
+index 0000000..801cfbe
+--- /dev/null
++++ b/tests/test_stage2_integrity.py
+@@ -0,0 +1,164 @@
++"""Sprint 1 tests: Stage 2 data integrity, targeted retry, and overview consistency."""
++
++import unittest
++from unittest.mock import MagicMock
++
++from core.llm import LLMError, SemanticEditor
++from core.models import NewsItem
++
++
++def _make_item(item_id: str, title: str = "Title") -> NewsItem:
++    return NewsItem(
++        id=item_id,
++        title=f"{title} {item_id}",
++        content="Detailed evidence content for testing analysis.",
++        url=f"https://example.com/{item_id}",
++        source_name="TestSource",
++    )
++
++
++def _valid_row(item_id: str) -> dict:
++    return {
++        "id": item_id,
++        "title_zh": f"中文标题 {item_id}",
++        "category": "宏观金融",
++        "region": "全球",
++        "event_id": f"evt_{item_id}",
++        "what_happened": f"这是关于 {item_id} 的核心事实描述，长度超过三十个字符。",
++        "background_cause": "背景原因",
++        "impact_analysis": "影响评估",
++        "future_watch": "后续关注",
++        "key_facts": ["事实1"],
++        "uncertainty_note": "",
++    }
++
++
++class TestStage2Integrity(unittest.TestCase):
++    def _profile(self, channel_id: str = "ai") -> dict:
++        return {
++            "channel_id": channel_id,
++            "display_name": "AI 日报",
++            "prompts": {"stage2": f"{channel_id}_stage2.txt"},
++        }
++
++    def test_normal_complete_return(self):
++        client = MagicMock()
++        client.chat_json.return_value = {
++            "daily_overview": "今日概览仅包含 a1 与 a2。",
++            "items": [_valid_row("a1"), _valid_row("a2")],
++        }
++        editor = SemanticEditor(client=client)
++        res, ov = editor.analyze_items([_make_item("a1"), _make_item("a2")], self._profile(), "")
++        self.assertEqual([x.id for x in res], ["a1", "a2"])
++        self.assertEqual(ov, "今日概览仅包含 a1 与 a2。")
++        self.assertEqual(editor.last_stage2_report["succeeded"], ["a1", "a2"])
++        self.assertEqual(editor.last_stage2_report["failed"], [])
++
++    def test_missing_one_item_recovers_via_targeted_retry_and_updates_overview(self):
++        client = MagicMock()
++        client.chat_json.side_effect = [
++            # Round 1: only returns a1, omits a2
++            {"daily_overview": "旧概览", "items": [_valid_row("a1")]},
++            # Round 2: targeted retry for a2 only
++            {"daily_overview": "单条概览", "items": [_valid_row("a2")]},
++            # Round 3: regenerated overview for [a1, a2]
++            {"daily_overview": "一致性概览：a1 与 a2。"},
++        ]
++        editor = SemanticEditor(client=client)
++        res, ov = editor.analyze_items([_make_item("a1"), _make_item("a2")], self._profile(), "")
++        self.assertEqual([x.id for x in res], ["a1", "a2"])
++        self.assertEqual(editor.last_stage2_report["succeeded"], ["a1"])
++        self.assertEqual(editor.last_stage2_report["retried_recovered"], ["a2"])
++        self.assertEqual(editor.last_stage2_report["failed"], [])
++        self.assertTrue(editor.last_stage2_report["overview_regenerated"])
++        self.assertEqual(ov, "一致性概览：a1 与 a2。")
++
++    def test_all_missing_triggers_retry_and_marks_failed_without_raw_leak(self):
++        client = MagicMock()
++        client.chat_json.return_value = {"daily_overview": "假概览", "items": []}
++        editor = SemanticEditor(client=client)
++        res, ov = editor.analyze_items([_make_item("a1"), _make_item("a2")], self._profile(), "")
++        self.assertEqual(res, [])
++        self.assertEqual(ov, "")
++        self.assertEqual(len(editor.last_stage2_report["failed"]), 2)
++
++    def test_unknown_and_duplicate_ids_are_detected_and_filtered(self):
++        client = MagicMock()
++        client.chat_json.side_effect = [
++            {
++                "daily_overview": "概览",
++                "items": [
++                    _valid_row("a1"),
++                    _valid_row("a1"),       # duplicate
++                    _valid_row("ghost_99"), # unknown
++                ],
++            },
++            # retry for missing a2
++            {"daily_overview": "最终概览", "items": [_valid_row("a2")]},
++            # overview regen
++            {"daily_overview": "最终一致性概览：a1 与 a2。"},
++        ]
++        editor = SemanticEditor(client=client)
++        res, ov = editor.analyze_items([_make_item("a1"), _make_item("a2")], self._profile(), "")
++        self.assertEqual([x.id for x in res], ["a1", "a2"])
++        reasons = {x["reason"] for x in editor.last_stage2_report["anomalies"]}
++        self.assertIn("duplicate_id", reasons)
++        self.assertIn("unknown_id", reasons)
++        self.assertEqual(ov, "最终一致性概览：a1 与 a2。")
++
++    def test_json_error_in_batch_recovers_or_fails_explicitly(self):
++        client = MagicMock()
++        client.chat_json.side_effect = [
++            LLMError("Malformed JSON"),
++            {"items": [_valid_row("a1")]},
++            LLMError("Still broken"),
++            {"daily_overview": "只包含 a1 的一致概览。"},
++        ]
++        editor = SemanticEditor(client=client)
++        res, ov = editor.analyze_items([_make_item("a1"), _make_item("a2")], self._profile(), "")
++        self.assertEqual([x.id for x in res], ["a1"])
++        self.assertEqual(editor.last_stage2_report["retried_recovered"], ["a1"])
++        self.assertEqual(len(editor.last_stage2_report["failed"]), 1)
++        self.assertEqual(editor.last_stage2_report["failed"][0]["id"], "a2")
++        self.assertEqual(ov, "只包含 a1 的一致概览。")
++
++    def test_channel_isolation_in_reports(self):
++        client = MagicMock()
++        client.chat_json.return_value = {"daily_overview": "概览", "items": [_valid_row("g1")]}
++        ed_global = SemanticEditor(client=client)
++        ed_ai = SemanticEditor(client=client)
++        ed_global.analyze_items([_make_item("g1")], self._profile("global"), "")
++        ed_ai.analyze_items([_make_item("a1")], self._profile("ai"), "")
++        self.assertEqual(ed_global.last_stage2_report["channel"], "global")
++        self.assertEqual(ed_ai.last_stage2_report["channel"], "ai")
++
++    def test_stage2_stats_are_mutually_exclusive_and_sum_to_input_and_fallback_filters_empty_titles(self):
++        client = MagicMock()
++        client.chat_json.side_effect = [
++            # Round 1: a1 succeeds, a2 has empty what_happened
++            {"daily_overview": "概览", "items": [_valid_row("a1"), {"id": "a2", "what_happened": ""}]},
++            # Round 2 retry for a2: still empty what_happened -> must be counted ONLY in failed
++            {"daily_overview": "概览", "items": [{"id": "a2", "what_happened": ""}]},
++            # Overview regen fails -> deterministic fallback
++            LLMError("overview timeout"),
++        ]
++        editor = SemanticEditor(client=client)
++        a1 = _make_item("a1")
++        a1.title = ""
++        res, ov = editor.analyze_items([a1, _make_item("a2")], self._profile(), "")
++        rep = editor.last_stage2_report
++        self.assertEqual(len(res), 1)
++        self.assertEqual(rep["succeeded"], ["a1"])
++        self.assertEqual(rep["retried_recovered"], [])
++        self.assertEqual(len(rep["failed"]), 1)
++        self.assertEqual(rep["failed"][0]["id"], "a2")
++        self.assertEqual(
++            len(rep["succeeded"]) + len(rep["retried_recovered"]) + len(rep["failed"]),
++            rep["input_count"],
++        )
++        self.assertTrue(rep["overview_used_fallback"])
++        self.assertIn("中文标题 a1", ov)
++
++
++if __name__ == "__main__":
++    unittest.main()
+diff --git a/web/server.py b/web/server.py
+index d0145c4..3a5b31b 100644
+--- a/web/server.py
++++ b/web/server.py
+@@ -119,11 +119,19 @@ class BriefingUIHandler(BaseHTTPRequestHandler):
+                 pass
+         return False
+ 
+-    def _send_html(self, html_text: str, status: int = HTTPStatus.OK) -> None:
++    def _send_html(
++        self,
++        html_text: str,
++        status: int = HTTPStatus.OK,
++        extra_headers: Dict[str, str] | None = None,
++    ) -> None:
+         body = html_text.encode("utf-8")
+         self.send_response(status)
+         self.send_header("Content-Type", "text/html; charset=utf-8")
+         self.send_header("Content-Length", str(len(body)))
++        if extra_headers:
++            for k, v in extra_headers.items():
++                self.send_header(k, v)
+         self.end_headers()
+         self.wfile.write(body)
+ 
+@@ -181,7 +189,13 @@ class BriefingUIHandler(BaseHTTPRequestHandler):
+             if not os.path.isfile(full_path):
+                 return self._send_json({"error": "Preview file not found"}, HTTPStatus.NOT_FOUND)
+             with open(full_path, "r", encoding="utf-8") as f:
+-                return self._send_html(f.read())
++                return self._send_html(
++                    f.read(),
++                    extra_headers={
++                        "Content-Security-Policy": "default-src 'none'; style-src 'unsafe-inline'; img-src https: http: data:;",
++                        "X-Content-Type-Options": "nosniff",
++                    },
++                )
+ 
+         return self._send_json({"error": "Not found"}, HTTPStatus.NOT_FOUND)
+ 

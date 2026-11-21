@@ -25,6 +25,68 @@ def _within_window(pub_dt, window_hours: int) -> bool:
     return pub_dt >= now - timedelta(hours=window_hours)
 
 
+_IMPORTANT_RELEASE_KEYWORDS = (
+    "security",
+    "cve-",
+    "vulnerability",
+    "breaking change",
+    "breaking:",
+    "critical",
+    "advisory",
+    "hotfix",
+    "feat",
+    "feature",
+    "support",
+    "architect",
+    "major",
+    "performance",
+    "memory",
+    "mcp",
+    "bugfix",
+    "fix:",
+    "fixes",
+)
+_TRIVIAL_RELEASE_KEYWORDS = ("typo", "bump version", "chore:", "docs:", "readme")
+
+
+def _safe_pub_timestamp(item: NewsItem) -> float:
+    try:
+        dt = parse_datetime(item.published_at)
+        return dt.timestamp() if dt is not None else 0.0
+    except Exception:
+        return 0.0
+
+
+def _is_substantive_release(item: NewsItem) -> bool:
+    haystack = f"{item.title} {item.content}".lower()
+    if any(kw in haystack for kw in _IMPORTANT_RELEASE_KEYWORDS):
+        return True
+    if len((item.content or "").strip()) >= 120 and not any(
+        tk in haystack for tk in _TRIVIAL_RELEASE_KEYWORDS
+    ):
+        return True
+    return False
+
+
+def _select_repo_releases(repo_items: List[NewsItem], max_per_repo: int = 2) -> List[NewsItem]:
+    """Prefer latest release per repo; keep up to max_per_repo if older ones carry substantive changes."""
+    if not repo_items:
+        return []
+    cap = max(1, int(max_per_repo))
+    indexed = list(enumerate(repo_items))
+    # Sort descending by valid timestamp while preserving original API order when timestamps are missing/invalid
+    indexed.sort(key=lambda pair: (-_safe_pub_timestamp(pair[1]), pair[0]))
+    ordered = [pair[1] for pair in indexed]
+
+    kept = [ordered[0]]
+    for older in ordered[1:]:
+        if len(kept) >= cap:
+            break
+        if _is_substantive_release(older):
+            kept.append(older)
+    return kept
+
+
 def _fetch_github_releases(cfg: Dict[str, Any], repos: List[str], window_hours: int) -> List[NewsItem]:
     items: List[NewsItem] = []
     use_proxy = bool(cfg.get("use_proxy", False))
@@ -42,6 +104,7 @@ def _fetch_github_releases(cfg: Dict[str, Any], repos: List[str], window_hours: 
             continue
         if not isinstance(releases, list):
             continue
+        repo_items: List[NewsItem] = []
         for rel in releases:
             if rel.get("draft"):
                 continue
@@ -52,7 +115,7 @@ def _fetch_github_releases(cfg: Dict[str, Any], repos: List[str], window_hours: 
             title = f"{repo} 发布 {rel.get('name') or tag}".strip()
             link = rel.get("html_url") or f"https://github.com/{repo}/releases"
             body = clean_html(rel.get("body") or "")[:900]
-            items.append(
+            repo_items.append(
                 NewsItem(
                     id=generate_id("gh", f"{repo}:{tag}:{link}"),
                     title=title,
@@ -65,7 +128,11 @@ def _fetch_github_releases(cfg: Dict[str, Any], repos: List[str], window_hours: 
                     collected_at=now_shanghai().isoformat(),
                 )
             )
+        items.extend(_select_repo_releases(repo_items, max_per_repo=int(cfg.get("max_per_repo", 2))))
     return items
+
+
+_RSS_CONTENT_NS = {"content": "http://purl.org/rss/1.0/modules/content/"}
 
 
 def _parse_feed_entries(
@@ -79,11 +146,16 @@ def _parse_feed_entries(
     root = ET.fromstring(xml_text)
     items: List[NewsItem] = []
 
-    # RSS 2.0
+    # RSS 2.0 (supports both <description> and <content:encoded>)
     for node in root.findall(".//item"):
         title = clean_html(node.findtext("title") or "")
         link = (node.findtext("link") or "").strip()
-        desc = clean_html(node.findtext("description") or "")
+        raw_desc = (
+            node.findtext("description")
+            or node.findtext("content:encoded", default="", namespaces=_RSS_CONTENT_NS)
+            or ""
+        )
+        desc = clean_html(raw_desc)
         pub_dt = parse_datetime(node.findtext("pubDate"))
         if not _within_window(pub_dt, window_hours) or not title or not link:
             continue
@@ -136,37 +208,126 @@ def _parse_feed_entries(
     return items
 
 
+_HN_AI_KEYWORDS = (
+    "ai",
+    "llm",
+    "agent",
+    "gpt",
+    "claude",
+    "gemini",
+    "deepseek",
+    "openai",
+    "anthropic",
+    "model",
+    "mcp",
+    "rag",
+    "langchain",
+    "langgraph",
+    "vllm",
+    "ollama",
+    "coding",
+    "inference",
+    "benchmark",
+    "eval",
+)
+
+
+def build_hn_algolia_url(
+    window_hours: int,
+    min_points: int = 15,
+    hits_per_page: int = 30,
+    query: str = "",
+) -> str:
+    cutoff_ts = int(now_shanghai().timestamp() - window_hours * 3600)
+    filter_expr = f"created_at_i>{cutoff_ts},points>{min_points}" if min_points > 0 else f"created_at_i>{cutoff_ts}"
+    numeric_filters = urllib.parse.quote(filter_expr)
+    q_part = f"&query={urllib.parse.quote(query)}" if query else ""
+    return (
+        "https://hn.algolia.com/api/v1/search_by_date"
+        f"?tags=story{q_part}&numericFilters={numeric_filters}&hitsPerPage={hits_per_page}"
+    )
+
+
+def _is_hn_ai_relevant(title: str, body_text: str = "", url: str = "") -> bool:
+    combined = f" {(title or '').lower()} {(body_text or '').lower()} {(url or '').lower()} "
+    for kw in _HN_AI_KEYWORDS:
+        if len(kw) <= 3:
+            if (
+                f" {kw} " in combined
+                or f"{kw}:" in combined
+                or f"({kw})" in combined
+                or f"{kw}-" in combined
+                or f"/{kw}" in combined
+            ):
+                return True
+        elif kw in combined:
+            return True
+    return False
+
+
 def _fetch_hn_ai(cfg: Dict[str, Any], window_hours: int) -> List[NewsItem]:
     max_items = int(cfg.get("max_items", 20))
+    min_points = int(cfg.get("min_points", 15))
     use_proxy = bool(cfg.get("use_proxy", False))
-    query = urllib.parse.quote("LLM OR AI agent OR OpenAI OR Anthropic OR DeepSeek")
-    url = f"https://hn.algolia.com/api/v1/search_by_date?tags=story&query={query}&hitsPerPage={max_items}"
-    data = fetch_json(url, timeout=12, use_proxy=use_proxy)
-    items: List[NewsItem] = []
-    for hit in (data or {}).get("hits") or []:
+
+    urls = [
+        build_hn_algolia_url(window_hours=window_hours, min_points=min_points, hits_per_page=30, query=""),
+        build_hn_algolia_url(window_hours=window_hours, min_points=0, hits_per_page=25, query="AI agent LLM MCP"),
+        build_hn_algolia_url(window_hours=window_hours, min_points=0, hits_per_page=25, query="RAG coding agent vLLM LangGraph"),
+    ]
+
+    hits_by_id: Dict[str, Dict[str, Any]] = {}
+    succeeded_queries = 0
+    last_exc: Exception | None = None
+
+    for url in urls:
+        try:
+            data = fetch_json(url, timeout=12, use_proxy=use_proxy, retries=1)
+            succeeded_queries += 1
+            for hit in (data or {}).get("hits") or []:
+                oid = str(hit.get("objectID") or "").strip()
+                if oid and oid not in hits_by_id:
+                    hits_by_id[oid] = hit
+        except Exception as exc:
+            last_exc = exc
+            logger.warning("HN Algolia query failed (%s): %s", url, exc)
+
+    if succeeded_queries == 0 and last_exc is not None:
+        raise last_exc
+
+    ranked: List[Tuple[int, NewsItem]] = []
+    for oid, hit in hits_by_id.items():
         pub_dt = parse_datetime(hit.get("created_at"))
         if not _within_window(pub_dt, window_hours):
             continue
         title = clean_html(hit.get("title") or "")
-        link = hit.get("url") or f"https://news.ycombinator.com/item?id={hit.get('objectID', '')}"
-        if not title:
+        story_text = clean_html(hit.get("story_text") or "")
+        link = hit.get("url") or f"https://news.ycombinator.com/item?id={oid}"
+        if not title or not _is_hn_ai_relevant(title, story_text, link):
             continue
-        points = hit.get("points") or 0
-        comments = hit.get("num_comments") or 0
-        items.append(
-            NewsItem(
-                id=generate_id("hn", str(hit.get("objectID") or link)),
-                title=title,
-                content=f"Hacker News 讨论：{points} points, {comments} comments.",
-                url=link,
-                source_name="Hacker News",
-                source_tier=int(cfg.get("tier", 2)),
-                category="工程社区讨论",
-                published_at=pub_dt.isoformat() if pub_dt else "",
-                collected_at=now_shanghai().isoformat(),
+        points = int(hit.get("points") or 0)
+        comments = int(hit.get("num_comments") or 0)
+        snippet = f" ({story_text[:240]})" if story_text else ""
+        ranked.append(
+            (
+                points + comments * 2,
+                NewsItem(
+                    id=generate_id("hn", oid or link),
+                    title=title,
+                    content=f"Hacker News 讨论：{points} points, {comments} comments.{snippet}",
+                    url=link,
+                    source_name="Hacker News",
+                    source_tier=int(cfg.get("tier", 2)),
+                    category="工程社区讨论",
+                    published_at=pub_dt.isoformat() if pub_dt else "",
+                    collected_at=now_shanghai().isoformat(),
+                    raw_data={"points": points, "comments": comments, "objectID": oid},
+                ),
             )
         )
-    return items
+
+    ranked.sort(key=lambda pair: (-pair[0], pair[1].id))
+    return [pair[1] for pair in ranked[:max_items]]
 
 
 def _fetch_arxiv(cfg: Dict[str, Any], window_hours: int) -> List[NewsItem]:

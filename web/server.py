@@ -119,11 +119,19 @@ class BriefingUIHandler(BaseHTTPRequestHandler):
                 pass
         return False
 
-    def _send_html(self, html_text: str, status: int = HTTPStatus.OK) -> None:
+    def _send_html(
+        self,
+        html_text: str,
+        status: int = HTTPStatus.OK,
+        extra_headers: Dict[str, str] | None = None,
+    ) -> None:
         body = html_text.encode("utf-8")
         self.send_response(status)
         self.send_header("Content-Type", "text/html; charset=utf-8")
         self.send_header("Content-Length", str(len(body)))
+        if extra_headers:
+            for k, v in extra_headers.items():
+                self.send_header(k, v)
         self.end_headers()
         self.wfile.write(body)
 
@@ -181,7 +189,13 @@ class BriefingUIHandler(BaseHTTPRequestHandler):
             if not os.path.isfile(full_path):
                 return self._send_json({"error": "Preview file not found"}, HTTPStatus.NOT_FOUND)
             with open(full_path, "r", encoding="utf-8") as f:
-                return self._send_html(f.read())
+                return self._send_html(
+                    f.read(),
+                    extra_headers={
+                        "Content-Security-Policy": "default-src 'none'; style-src 'unsafe-inline'; img-src https: http: data:;",
+                        "X-Content-Type-Options": "nosniff",
+                    },
+                )
 
         return self._send_json({"error": "Not found"}, HTTPStatus.NOT_FOUND)
 
