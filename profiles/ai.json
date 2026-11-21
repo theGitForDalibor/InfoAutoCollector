@@ -5,21 +5,21 @@
   "accent_color": "#0f766e",
   "enabled": true,
   "window_hours": 48,
-  "target_count": 8,
+  "target_count": 6,
   "candidate_pool_size": 40,
   "pool_config": {
-    "min_per_source": 4,
-    "max_source_share": 0.45,
+    "min_per_source": 3,
+    "max_source_share": 0.35,
     "source_caps": {
-      "arXiv cs.AI/CL": 6
+      "arXiv cs.AI/CL": 4
     }
   },
   "enable_full_text": true,
   "soft_caps": {
-    "max_per_source": 4,
-    "max_per_category": 4,
-    "max_total": 10,
-    "min_summary_chars": 20
+    "max_per_source": 3,
+    "max_per_category": 3,
+    "max_total": 7,
+    "min_summary_chars": 25
   },
   "focus_topics": [
     "AI Agent 框架、Coding Agent 与 MCP 协议（LangGraph / MCP / Spring AI）",
@@ -56,6 +56,9 @@
     }
   },
   "github_repos": [
+    "anthropics/claude-code",
+    "cline/cline",
+    "All-Hands-AI/OpenHands",
     "langchain-ai/langgraph",
     "spring-projects/spring-ai",
     "langchain4j/langchain4j",
@@ -137,6 +140,30 @@
       "name": "Weaviate Blog",
       "url": "https://weaviate.io/blog/rss.xml",
       "category": "工程社区讨论",
+      "use_proxy": false,
+      "enabled": true
+    },
+    {
+      "id": "langchain_blog",
+      "name": "LangChain Blog",
+      "url": "https://blog.langchain.dev/rss/",
+      "category": "工程社区讨论",
+      "use_proxy": false,
+      "enabled": false
+    },
+    {
+      "id": "cloudflare_ai",
+      "name": "Cloudflare AI Blog",
+      "url": "https://blog.cloudflare.com/tag/ai/rss/",
+      "category": "工程社区讨论",
+      "use_proxy": false,
+      "enabled": true
+    },
+    {
+      "id": "vercel_blog",
+      "name": "Vercel Blog",
+      "url": "https://vercel.com/atom",
+      "category": "框架与工具发布",
       "use_proxy": false,
       "enabled": true
     }

@@ -199,6 +199,14 @@ class TestHackerNewsFix(unittest.TestCase):
         self.assertEqual(len(parsed), 1)
         self.assertIn("MCP 2026-07-28", parsed[0].content)
 
+    def test_wscn_noise_filter_drops_entertainment_but_keeps_macro(self):
+        from channels.global_news import _is_wscn_noise
+
+        self.assertTrue(_is_wscn_noise("《GTA6》带动PS5价格持续上涨", "Pro版本涨至1.6万元"))
+        self.assertTrue(_is_wscn_noise("某品牌汽车开启全国大规模交付", "单月交付破万"))
+        self.assertFalse(_is_wscn_noise("美联储主席谈利率路径与关税冲击", "市场关注后续CPI数据"))
+        self.assertFalse(_is_wscn_noise("国产算力芯片完成新版大模型适配", "涉及游戏与视频推理场景"))
+
 
 if __name__ == "__main__":
     unittest.main()

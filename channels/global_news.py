@@ -21,6 +21,52 @@ def _within_window(pub_dt, window_hours: int) -> bool:
     return pub_dt >= now - timedelta(hours=window_hours)
 
 
+_WSCN_NOISE_KEYWORDS = (
+    "gta6",
+    "ps5",
+    "游戏",
+    "票房",
+    "演唱会",
+    "综艺",
+    "明星",
+    "体育",
+    "首金",
+    "大乐透",
+    "双色球",
+    "开启交付",
+    "大规模交付",
+    "大定",
+    "涨停",
+    "跌停",
+    "龙虎榜",
+)
+_WSCN_MACRO_OVERRIDE = (
+    "央行",
+    "美联储",
+    "利率",
+    "关税",
+    "制裁",
+    "停火",
+    "外交",
+    "峰会",
+    "芯片",
+    "算力",
+    "能源",
+    "原油",
+    "黄金",
+    "国债",
+    "gdp",
+    "cpi",
+)
+
+
+def _is_wscn_noise(title: str, content: str) -> bool:
+    text = f"{title} {content}".lower()
+    if any(mk in text for mk in _WSCN_MACRO_OVERRIDE):
+        return False
+    return any(nk in text for nk in _WSCN_NOISE_KEYWORDS)
+
+
 def _fetch_wscn(cfg: Dict[str, Any], window_hours: int) -> Tuple[List[NewsItem], bool]:
     items: List[NewsItem] = []
     max_pages = int(cfg.get("max_pages", 6))
@@ -53,6 +99,8 @@ def _fetch_wscn(cfg: Dict[str, Any], window_hours: int) -> Tuple[List[NewsItem],
             content = clean_html(row.get("content_text") or row.get("content") or "")
             if not title:
                 title = content[:72]
+            if _is_wscn_noise(title, content):
+                continue
             link = row.get("uri") or f"https://wallstreetcn.com/live/global/{row.get('id', '')}"
             items.append(
                 NewsItem(
@@ -191,6 +239,27 @@ def collect_global_news(
 
     runners = {
         "wscn_global": lambda c: _fetch_wscn(c, window_hours),
+        "cnbc_world": lambda c: _fetch_rss_feed(
+            "https://search.cnbc.com/rs/search/combinedcms/view.xml?partnerId=wrss01&id=100727362",
+            "CNBC World",
+            "地缘政治",
+            c,
+            window_hours,
+        ),
+        "cnbc_economy": lambda c: _fetch_rss_feed(
+            "https://search.cnbc.com/rs/search/combinedcms/view.xml?partnerId=wrss01&id=20910258",
+            "CNBC Economy",
+            "宏观金融",
+            c,
+            window_hours,
+        ),
+        "npr_world": lambda c: _fetch_rss_feed(
+            "https://feeds.npr.org/1004/rss.xml",
+            "NPR World",
+            "国际外交",
+            c,
+            window_hours,
+        ),
         "chinanews_world": lambda c: _fetch_rss_feed(
             "https://www.chinanews.com.cn/rss/world.xml",
             "中新网国际",

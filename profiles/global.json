@@ -5,18 +5,18 @@
   "accent_color": "#1e3a8a",
   "enabled": true,
   "window_hours": 36,
-  "target_count": 8,
+  "target_count": 6,
   "candidate_pool_size": 40,
   "pool_config": {
-    "min_per_source": 5,
-    "max_source_share": 0.55
+    "min_per_source": 4,
+    "max_source_share": 0.4
   },
   "enable_full_text": true,
   "soft_caps": {
-    "max_per_source": 4,
-    "max_per_category": 4,
-    "max_total": 10,
-    "min_summary_chars": 20
+    "max_per_source": 3,
+    "max_per_category": 3,
+    "max_total": 7,
+    "min_summary_chars": 25
   },
   "focus_topics": [
     "全球央行货币政策与宏观经济",
@@ -35,6 +35,24 @@
       "tier": 1,
       "max_pages": 6,
       "max_items": 60,
+      "use_proxy": false
+    },
+    "cnbc_world": {
+      "enabled": true,
+      "tier": 1,
+      "max_items": 20,
+      "use_proxy": false
+    },
+    "cnbc_economy": {
+      "enabled": true,
+      "tier": 1,
+      "max_items": 20,
+      "use_proxy": false
+    },
+    "npr_world": {
+      "enabled": true,
+      "tier": 1,
+      "max_items": 20,
       "use_proxy": false
     },
     "chinanews_world": {
