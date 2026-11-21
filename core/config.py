@@ -90,12 +90,35 @@ def save_prompt_text(filename: str, content: str):
 
 
 def load_llm_config() -> Dict[str, Any]:
+    base_url = (
+        os.getenv("LLM_BASE_URL")
+        or os.getenv("DEEPSEEK_BASE_URL")
+        or "https://api.deepseek.com"
+    ).rstrip("/")
+    api_key = (
+        os.getenv("LLM_API_KEY")
+        or os.getenv("GEMINI_API_KEY")
+        or os.getenv("DEEPSEEK_API_KEY")
+        or ""
+    ).strip()
+    model = (
+        os.getenv("LLM_MODEL")
+        or os.getenv("DEEPSEEK_MODEL")
+        or "deepseek-flash"
+    ).strip()
+    fallback_model = os.getenv("LLM_FALLBACK_MODEL", "").strip()
+    use_proxy = os.getenv("LLM_USE_PROXY", "").strip().lower()
+    auto_proxy = use_proxy == "true" or (
+        use_proxy != "false" and "googleapis.com" in base_url
+    )
     return {
-        "base_url": os.getenv("DEEPSEEK_BASE_URL", "https://api.deepseek.com").rstrip("/"),
-        "api_key": os.getenv("DEEPSEEK_API_KEY", "").strip(),
-        "model": os.getenv("DEEPSEEK_MODEL", "deepseek-flash").strip(),
-        "timeout": int(os.getenv("DEEPSEEK_TIMEOUT", "60")),
-        "max_retries": int(os.getenv("DEEPSEEK_MAX_RETRIES", "2")),
+        "base_url": base_url,
+        "api_key": api_key,
+        "model": model,
+        "fallback_model": fallback_model,
+        "use_proxy": auto_proxy,
+        "timeout": int(os.getenv("LLM_TIMEOUT") or os.getenv("DEEPSEEK_TIMEOUT", "60")),
+        "max_retries": int(os.getenv("LLM_MAX_RETRIES") or os.getenv("DEEPSEEK_MAX_RETRIES", "2")),
     }
 
 

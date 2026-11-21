@@ -8,7 +8,7 @@ import urllib.error
 import urllib.request
 from typing import Any, Dict, List, Optional, Tuple
 
-from core.config import load_llm_config, load_prompt_text
+from core.config import get_proxy_url, load_llm_config, load_prompt_text
 from core.models import NewsItem
 
 logger = logging.getLogger("daily_briefing.llm")
@@ -43,15 +43,28 @@ def _extract_json_object(raw_text: str) -> Dict[str, Any]:
 
 
 class DeepSeekClient:
-    """Minimal stdlib HTTP client for DeepSeek /chat/completions."""
+    """Minimal stdlib HTTP client for OpenAI-compatible /chat/completions (DeepSeek & Gemini)."""
 
     def __init__(self, config: Optional[Dict[str, Any]] = None):
         cfg = config or load_llm_config()
         self.base_url = cfg["base_url"].rstrip("/")
         self.api_key = cfg["api_key"]
         self.model = cfg["model"]
+        self.fallback_model = str(cfg.get("fallback_model", "")).strip()
+        self.use_proxy = bool(cfg.get("use_proxy", False))
         self.timeout = int(cfg.get("timeout", 90))
         self.max_retries = int(cfg.get("max_retries", 2))
+
+    def _open_request(self, req: urllib.request.Request) -> str:
+        proxy_url = get_proxy_url() if self.use_proxy else ""
+        if self.use_proxy and proxy_url:
+            opener = urllib.request.build_opener(
+                urllib.request.ProxyHandler({"http": proxy_url, "https": proxy_url})
+            )
+        else:
+            opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+        with opener.open(req, timeout=self.timeout) as resp:
+            return resp.read().decode("utf-8", errors="replace")
 
     def chat_json(
         self,
@@ -61,52 +74,57 @@ class DeepSeekClient:
         temperature: float = 0.2,
     ) -> Dict[str, Any]:
         if not self.api_key:
-            raise LLMError("DEEPSEEK_API_KEY is not configured")
+            raise LLMError("LLM_API_KEY / GEMINI_API_KEY / DEEPSEEK_API_KEY is not configured")
 
         endpoint = f"{self.base_url}/chat/completions"
-        payload = {
-            "model": self.model,
-            "messages": [
-                {"role": "system", "content": system_prompt},
-                {"role": "user", "content": user_prompt},
-            ],
-            "temperature": temperature,
-            "max_tokens": max_tokens,
-            "response_format": {"type": "json_object"},
-        }
-        body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
         headers = {
             "Content-Type": "application/json",
             "Authorization": f"Bearer {self.api_key}",
         }
+        models_to_try = [self.model]
+        if self.fallback_model and self.fallback_model != self.model:
+            models_to_try.append(self.fallback_model)
 
         last_err: Optional[Exception] = None
-        for attempt in range(self.max_retries + 1):
-            req = urllib.request.Request(endpoint, data=body, headers=headers, method="POST")
-            try:
-                with urllib.request.urlopen(req, timeout=self.timeout) as resp:
-                    raw = resp.read().decode("utf-8", errors="replace")
-                parsed = json.loads(raw)
-                choices = parsed.get("choices") or []
-                if not choices:
-                    raise LLMError("DeepSeek response missing choices")
-                choice = choices[0]
-                finish_reason = choice.get("finish_reason")
-                if finish_reason == "length":
-                    raise LLMError("DeepSeek output truncated (finish_reason=length)")
-                content = (choice.get("message") or {}).get("content", "")
-                return _extract_json_object(content)
-            except (urllib.error.URLError, urllib.error.HTTPError, TimeoutError, LLMError, json.JSONDecodeError) as exc:
-                last_err = exc
-                logger.warning(
-                    "DeepSeek attempt %d/%d failed: %s",
-                    attempt + 1,
-                    self.max_retries + 1,
-                    exc,
-                )
-                if attempt < self.max_retries:
-                    time.sleep(2 ** attempt)
-        raise LLMError(f"DeepSeek failed after retries: {last_err}")
+        for model_name in models_to_try:
+            payload = {
+                "model": model_name,
+                "messages": [
+                    {"role": "system", "content": system_prompt},
+                    {"role": "user", "content": user_prompt},
+                ],
+                "temperature": temperature,
+                "max_tokens": max_tokens,
+                "response_format": {"type": "json_object"},
+            }
+            body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+
+            for attempt in range(self.max_retries + 1):
+                req = urllib.request.Request(endpoint, data=body, headers=headers, method="POST")
+                try:
+                    raw = self._open_request(req)
+                    parsed = json.loads(raw)
+                    choices = parsed.get("choices") or []
+                    if not choices:
+                        raise LLMError("LLM response missing choices")
+                    choice = choices[0]
+                    finish_reason = choice.get("finish_reason")
+                    if finish_reason == "length":
+                        raise LLMError("LLM output truncated (finish_reason=length)")
+                    content = (choice.get("message") or {}).get("content", "")
+                    return _extract_json_object(content)
+                except (urllib.error.URLError, urllib.error.HTTPError, TimeoutError, LLMError, json.JSONDecodeError) as exc:
+                    last_err = exc
+                    logger.warning(
+                        "LLM (%s) attempt %d/%d failed: %s",
+                        model_name,
+                        attempt + 1,
+                        self.max_retries + 1,
+                        exc,
+                    )
+                    if attempt < self.max_retries:
+                        time.sleep(2 ** attempt)
+        raise LLMError(f"LLM failed after retries: {last_err}")
 
 
 class SemanticEditor:
