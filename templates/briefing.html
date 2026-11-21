@@ -1,0 +1,82 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>{{ display_name }} - {{ run_date }}</title>
+  <style>
+    body { margin: 0; padding: 0; background: #f4f6f8; color: #1f2937; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "PingFang SC", "Microsoft YaHei", sans-serif; line-height: 1.6; }
+    .container { max-width: 760px; margin: 24px auto; background: #ffffff; border-radius: 10px; overflow: hidden; box-shadow: 0 2px 10px rgba(0,0,0,0.06); }
+    .header { background: {{ accent_color }}; color: #ffffff; padding: 24px 28px; }
+    .header h1 { margin: 0 0 6px 0; font-size: 22px; }
+    .header .meta { font-size: 13px; opacity: 0.9; }
+    .banner-warn { background: #fef3c7; color: #92400e; padding: 10px 28px; font-size: 13px; border-bottom: 1px solid #fde68a; }
+    .overview { padding: 18px 28px; background: #f8fafc; border-bottom: 1px solid #e5e7eb; font-size: 15px; }
+    .section-title { margin: 22px 28px 10px; font-size: 16px; color: {{ accent_color }}; border-left: 4px solid {{ accent_color }}; padding-left: 10px; }
+    .card { margin: 12px 28px; padding: 16px 18px; border: 1px solid #e5e7eb; border-radius: 8px; background: #ffffff; }
+    .card-title { margin: 0 0 8px 0; font-size: 17px; }
+    .card-title a { color: #111827; text-decoration: none; }
+    .card-title a:hover { text-decoration: underline; }
+    .badges { margin-bottom: 10px; font-size: 12px; color: #6b7280; }
+    .badge { display: inline-block; background: #eef2ff; color: #3730a3; padding: 2px 8px; border-radius: 999px; margin-right: 6px; }
+    .field { margin: 6px 0; font-size: 14px; }
+    .field strong { color: #111827; }
+    .footer { padding: 16px 28px; background: #f9fafb; border-top: 1px solid #e5e7eb; font-size: 12px; color: #6b7280; }
+  </style>
+</head>
+<body>
+  <div class="container">
+    <div class="header">
+      <h1>{{ display_name }} · {{ run_date }}</h1>
+      <div class="meta">{{ subtitle }} | 共 {{ items|length }} 条精选 | 生成于 {{ generated_at }}</div>
+    </div>
+
+    {% if window_incomplete %}
+    <div class="banner-warn">
+      提示：部分信源在本次采集期间达到分页上限或发生超时，时间窗口覆盖可能不完整。
+    </div>
+    {% endif %}
+
+    {% if daily_overview %}
+    <div class="overview">
+      <strong>今日概览：</strong>{{ daily_overview }}
+    </div>
+    {% endif %}
+
+    {% for category, cat_items in grouped_items.items() %}
+      <h2 class="section-title">{{ category }} ({{ cat_items|length }})</h2>
+      {% for item in cat_items %}
+      <div class="card">
+        <h3 class="card-title"><a href="{{ item.url }}" target="_blank" rel="noopener noreferrer">{{ item.title }}</a></h3>
+        <div class="badges">
+          <span class="badge">{{ item.source_name }}</span>
+          {% if item.region %}<span class="badge">{{ item.region }}</span>{% endif %}
+          <span class="badge">评分 {{ "%.0f"|format(item.importance_score) }}</span>
+          {% if item.published_at %}<span>{{ item.published_at[:16] }}</span>{% endif %}
+        </div>
+        {% if item.what_happened %}
+        <div class="field"><strong>核心事实：</strong>{{ item.what_happened }}</div>
+        {% endif %}
+        {% if item.background_cause %}
+        <div class="field"><strong>背景动因：</strong>{{ item.background_cause }}</div>
+        {% endif %}
+        {% if item.impact_analysis %}
+        <div class="field"><strong>影响评估：</strong>{{ item.impact_analysis }}</div>
+        {% endif %}
+        {% if item.future_watch %}
+        <div class="field"><strong>后续关注：</strong>{{ item.future_watch }}</div>
+        {% endif %}
+        {% if item.uncertainty_note %}
+        <div class="field"><strong>不确定性：</strong>{{ item.uncertainty_note }}</div>
+        {% endif %}
+      </div>
+      {% endfor %}
+    {% endfor %}
+
+    <div class="footer">
+      Channel: {{ channel_id }} | QA 通过 {{ qa_report.passed_count }}/{{ qa_report.input_count }} |
+      信源状态：{% for sname, sinfo in source_health.items() %}{{ sname }}({{ sinfo.status }}:{{ sinfo.count }}){% if not loop.last %}, {% endif %}{% endfor %}
+    </div>
+  </div>
+</body>
+</html>

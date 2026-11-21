@@ -1,0 +1,137 @@
+{
+  "channel_id": "ai",
+  "display_name": "AI 与工程前沿日报",
+  "description": "Agent 框架、模型发布、工程实践与前沿研究",
+  "accent_color": "#0f766e",
+  "enabled": true,
+  "window_hours": 48,
+  "target_count": 10,
+  "candidate_pool_size": 30,
+  "enable_full_text": true,
+  "soft_caps": {
+    "max_per_source": 4,
+    "max_per_category": 4,
+    "max_total": 10,
+    "min_summary_chars": 20
+  },
+  "focus_topics": [
+    "AI Agent 框架与协议（LangGraph / MCP / Spring AI）",
+    "大模型推理优化与本地部署（vLLM / Ollama）",
+    "AI 评测、可观测性与工程质量（Langfuse / Phoenix / Ragas）",
+    "官方模型与前沿研究发布"
+  ],
+  "prompts": {
+    "stage1": "ai_stage1.txt",
+    "stage2": "ai_stage2.txt"
+  },
+  "sources": {
+    "github_releases": {
+      "enabled": true,
+      "tier": 1,
+      "use_proxy": false
+    },
+    "rss_blogs": {
+      "enabled": true,
+      "tier": 1,
+      "max_items_per_feed": 8
+    },
+    "hacker_news": {
+      "enabled": true,
+      "tier": 2,
+      "max_items": 20,
+      "use_proxy": false
+    },
+    "arxiv": {
+      "enabled": true,
+      "tier": 2,
+      "max_items": 15,
+      "use_proxy": false
+    }
+  },
+  "github_repos": [
+    "langchain-ai/langgraph",
+    "spring-projects/spring-ai",
+    "langchain4j/langchain4j",
+    "modelcontextprotocol/servers",
+    "modelcontextprotocol/specification",
+    "langchain-ai/langchain",
+    "anthropics/anthropic-sdk-python",
+    "openai/openai-python",
+    "crewAIInc/crewAI",
+    "deepseek-ai/deepseek-harness",
+    "run-llama/llama_index",
+    "langfuse/langfuse",
+    "Arize-ai/phoenix",
+    "promptfoo/promptfoo",
+    "confident-ai/deepeval",
+    "vibrantlabsai/ragas",
+    "ollama/ollama",
+    "vllm-project/vllm"
+  ],
+  "rss_feeds": [
+    {
+      "id": "openai_blog",
+      "name": "OpenAI Blog",
+      "url": "https://openai.com/news/rss.xml",
+      "category": "官方博客与研究",
+      "use_proxy": false,
+      "enabled": true
+    },
+    {
+      "id": "deepmind_research",
+      "name": "Google DeepMind",
+      "url": "https://deepmind.google/blog/rss.xml",
+      "category": "官方博客与研究",
+      "use_proxy": false,
+      "enabled": true
+    },
+    {
+      "id": "google_ai_blog",
+      "name": "Google AI Blog",
+      "url": "https://blog.google/innovation-and-ai/technology/ai/rss/",
+      "category": "官方博客与研究",
+      "use_proxy": false,
+      "enabled": true
+    },
+    {
+      "id": "spring_releases",
+      "name": "Spring Releases",
+      "url": "https://spring.io/blog/category/releases.atom",
+      "category": "框架与工具发布",
+      "use_proxy": false,
+      "enabled": true
+    },
+    {
+      "id": "huggingface_blog",
+      "name": "Hugging Face Blog",
+      "url": "https://huggingface.co/blog/feed.xml",
+      "category": "官方博客与研究",
+      "use_proxy": true,
+      "enabled": true
+    },
+    {
+      "id": "simon_willison",
+      "name": "Simon Willison",
+      "url": "https://simonwillison.net/atom/everything/",
+      "category": "工程社区讨论",
+      "use_proxy": true,
+      "enabled": true
+    },
+    {
+      "id": "arize_blog",
+      "name": "Arize AI Blog",
+      "url": "https://arize.com/feed/",
+      "category": "工程社区讨论",
+      "use_proxy": false,
+      "enabled": true
+    },
+    {
+      "id": "weaviate_blog",
+      "name": "Weaviate Blog",
+      "url": "https://weaviate.io/blog/rss.xml",
+      "category": "工程社区讨论",
+      "use_proxy": false,
+      "enabled": true
+    }
+  ]
+}

@@ -1,0 +1,242 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>InfoAutoCollector - 管理台</title>
+  <style>
+    :root { --bg: #f3f5f8; --card: #ffffff; --border: #e5e7eb; --text: #111827; --muted: #6b7280; --primary: #1d4ed8; }
+    * { box-sizing: border-box; }
+    body { margin: 0; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif; background: var(--bg); color: var(--text); }
+    header { background: #111827; color: #fff; padding: 14px 24px; display: flex; justify-content: space-between; align-items: center; }
+    header h1 { margin: 0; font-size: 18px; }
+    .tabs { display: flex; gap: 8px; }
+    .tab-btn { border: 1px solid #374151; background: #1f2937; color: #e5e7eb; padding: 6px 14px; border-radius: 6px; cursor: pointer; font-size: 13px; }
+    .tab-btn.active { background: var(--primary); border-color: var(--primary); color: #fff; }
+    .layout { display: grid; grid-template-columns: 440px 1fr; gap: 16px; padding: 16px 24px; height: calc(100vh - 56px); }
+    .panel { background: var(--card); border: 1px solid var(--border); border-radius: 10px; padding: 16px; overflow-y: auto; display: flex; flex-direction: column; gap: 14px; }
+    .section-h { margin: 0 0 8px 0; font-size: 14px; font-weight: 600; color: #1f2937; display: flex; justify-content: space-between; align-items: center; }
+    .status-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; font-size: 12px; }
+    .stat-box { background: #f9fafb; border: 1px solid var(--border); border-radius: 6px; padding: 8px 10px; }
+    .stat-box .lbl { color: var(--muted); display: block; }
+    .stat-box .val { font-weight: 600; font-size: 14px; }
+    .source-list { display: flex; flex-direction: column; gap: 6px; }
+    .source-row { display: flex; justify-content: space-between; align-items: center; font-size: 13px; padding: 6px 10px; border: 1px solid var(--border); border-radius: 6px; }
+    textarea { width: 100%; font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 12px; border: 1px solid var(--border); border-radius: 6px; padding: 10px; resize: vertical; }
+    .btn-row { display: flex; gap: 8px; flex-wrap: wrap; }
+    button.btn { border: 1px solid var(--border); background: #fff; padding: 7px 12px; border-radius: 6px; cursor: pointer; font-size: 13px; }
+    button.btn.primary { background: var(--primary); border-color: var(--primary); color: #fff; }
+    button.btn.teal { background: #0f766e; border-color: #0f766e; color: #fff; }
+    select, input[type="number"] { padding: 5px 8px; border: 1px solid var(--border); border-radius: 6px; font-size: 13px; }
+    iframe { width: 100%; flex: 1; border: 1px solid var(--border); border-radius: 8px; background: #fff; min-height: 460px; }
+    .msg { font-size: 12px; color: #047857; min-height: 18px; }
+  </style>
+</head>
+<body>
+  <header>
+    <h1>InfoAutoCollector · 分层编辑与预览台</h1>
+    <div class="tabs">
+      <button class="tab-btn active" onclick="switchChannel('global')" id="tab-global">全球综合新闻 (global)</button>
+      <button class="tab-btn" onclick="switchChannel('ai')" id="tab-ai">AI 与工程前沿 (ai)</button>
+    </div>
+  </header>
+
+  <div class="layout">
+    <div class="panel">
+      <div>
+        <div class="section-h">频道状态 & 快速运行</div>
+        <div class="status-grid" id="status-grid"></div>
+        <div class="btn-row" style="margin-top: 10px;">
+          <button class="btn teal" onclick="runDry(true)">Mock 预览生成</button>
+          <button class="btn primary" onclick="runDry(false)">真实采集 Dry-Run</button>
+        </div>
+        <div class="msg" id="run-msg"></div>
+      </div>
+
+      <div>
+        <div class="section-h">信源开关（即时保存）</div>
+        <div class="source-list" id="source-list"></div>
+      </div>
+
+      <div>
+        <div class="section-h">
+          <span>Prompt 分层编辑</span>
+          <select id="prompt-select" onchange="loadPrompt()"></select>
+        </div>
+        <textarea id="prompt-editor" rows="9"></textarea>
+        <div class="btn-row" style="margin-top: 6px;">
+          <button class="btn primary" onclick="savePrompt()">保存 Prompt</button>
+        </div>
+      </div>
+
+      <div>
+        <div class="section-h">频道 Profile JSON 编辑</div>
+        <textarea id="profile-editor" rows="10"></textarea>
+        <div class="btn-row" style="margin-top: 6px;">
+          <button class="btn primary" onclick="saveProfileJson()">保存 Profile JSON</button>
+        </div>
+      </div>
+    </div>
+
+    <div class="panel">
+      <div class="section-h">
+        <span>HTML 邮件预览</span>
+        <div class="btn-row">
+          <select id="preview-select" onchange="loadPreview()"></select>
+          <button class="btn" onclick="refreshAll()">刷新</button>
+        </div>
+      </div>
+      <iframe id="preview-frame" title="Briefing Preview"></iframe>
+    </div>
+  </div>
+
+  <script>
+    let stateData = null;
+    let currentChannel = 'global';
+
+    async function refreshAll() {
+      const res = await fetch('/api/channels');
+      stateData = await res.json();
+      renderChannel();
+    }
+
+    function switchChannel(ch) {
+      currentChannel = ch;
+      document.getElementById('tab-global').classList.toggle('active', ch === 'global');
+      document.getElementById('tab-ai').classList.toggle('active', ch === 'ai');
+      renderChannel();
+    }
+
+    function renderChannel() {
+      if (!stateData) return;
+      const chData = stateData.channels[currentChannel];
+      const profile = chData.profile;
+
+      const sg = document.getElementById('status-grid');
+      const jStatus = (chData.today_journal && chData.today_journal.status) || '未发送';
+      sg.innerHTML = `
+        <div class="stat-box"><span class="lbl">今日发送状态</span><span class="val">${jStatus}</span></div>
+        <div class="stat-box"><span class="lbl">已去重条目数</span><span class="val">${chData.seen_count}</span></div>
+        <div class="stat-box"><span class="lbl">目标条数 / 窗口</span><span class="val">${profile.target_count} 条 / ${profile.window_hours}h</span></div>
+        <div class="stat-box"><span class="lbl">上次运行</span><span class="val">${(chData.last_run_at || '无').slice(0, 16)}</span></div>
+      `;
+
+      const sl = document.getElementById('source-list');
+      sl.innerHTML = '';
+      for (const [key, cfg] of Object.entries(profile.sources || {})) {
+        const row = document.createElement('div');
+        row.className = 'source-row';
+        row.innerHTML = `
+          <span><strong>${key}</strong> (Tier ${cfg.tier || 1})</span>
+          <label><input type="checkbox" ${cfg.enabled ? 'checked' : ''} onchange="toggleSource('${key}', this.checked)"> 启用</label>
+        `;
+        sl.appendChild(row);
+      }
+
+      document.getElementById('profile-editor').value = JSON.stringify(profile, null, 2);
+
+      const ps = document.getElementById('prompt-select');
+      ps.innerHTML = '';
+      const chPrompts = [profile.prompts?.stage1, profile.prompts?.stage2].filter(Boolean);
+      for (const p of chPrompts) {
+        const opt = document.createElement('option');
+        opt.value = p;
+        opt.textContent = p;
+        ps.appendChild(opt);
+      }
+      loadPrompt();
+
+      const pvs = document.getElementById('preview-select');
+      pvs.innerHTML = '';
+      for (const f of (chData.drafts || [])) {
+        const opt = document.createElement('option');
+        opt.value = `drafts/${f}`;
+        opt.textContent = `[草稿] ${f}`;
+        pvs.appendChild(opt);
+      }
+      for (const f of (chData.sent || [])) {
+        const opt = document.createElement('option');
+        opt.value = `sent/${f}`;
+        opt.textContent = `[已发] ${f}`;
+        pvs.appendChild(opt);
+      }
+      loadPreview();
+    }
+
+    async function toggleSource(key, enabled) {
+      const profile = stateData.channels[currentChannel].profile;
+      profile.sources[key].enabled = enabled;
+      await fetch(`/api/channels/${currentChannel}/profile`, {
+        method: 'POST',
+        headers: {'Content-Type': 'application/json'},
+        body: JSON.stringify(profile)
+      });
+      document.getElementById('run-msg').textContent = `已更新信源 ${key} 状态为 ${enabled ? '启用' : '停用'}`;
+      document.getElementById('profile-editor').value = JSON.stringify(profile, null, 2);
+    }
+
+    async function saveProfileJson() {
+      const msg = document.getElementById('run-msg');
+      try {
+        const obj = JSON.parse(document.getElementById('profile-editor').value);
+        const res = await fetch(`/api/channels/${currentChannel}/profile`, {
+          method: 'POST',
+          headers: {'Content-Type': 'application/json'},
+          body: JSON.stringify(obj)
+        });
+        const data = await res.json();
+        msg.textContent = data.ok ? 'Profile 已保存' : `保存失败: ${data.error}`;
+        await refreshAll();
+      } catch (e) {
+        msg.textContent = `JSON 格式错误: ${e.message}`;
+      }
+    }
+
+    async function loadPrompt() {
+      const name = document.getElementById('prompt-select').value;
+      if (!name) return;
+      const res = await fetch(`/api/prompts/${name}`);
+      const data = await res.json();
+      document.getElementById('prompt-editor').value = data.content || '';
+    }
+
+    async function savePrompt() {
+      const name = document.getElementById('prompt-select').value;
+      const content = document.getElementById('prompt-editor').value;
+      const res = await fetch(`/api/prompts/${name}`, {
+        method: 'POST',
+        headers: {'Content-Type': 'application/json'},
+        body: JSON.stringify({content})
+      });
+      const data = await res.json();
+      document.getElementById('run-msg').textContent = data.ok ? `已保存 ${name}` : `保存失败: ${data.error}`;
+    }
+
+    function loadPreview() {
+      const val = document.getElementById('preview-select').value;
+      const frame = document.getElementById('preview-frame');
+      if (!val) {
+        frame.srcdoc = '<p style="padding:20px;color:#666;font-family:sans-serif;">暂无草稿或已发送邮件，请点击左侧“Mock 预览生成”或“真实采集 Dry-Run”。</p>';
+        return;
+      }
+      frame.removeAttribute('srcdoc');
+      frame.src = `/api/preview/${currentChannel}/${val}`;
+    }
+
+    async function runDry(mock) {
+      const msg = document.getElementById('run-msg');
+      msg.textContent = mock ? '正在运行 Mock 预览生成...' : '正在运行真实采集 Dry-Run（约需 10-40 秒）...';
+      const res = await fetch(`/api/run/${currentChannel}`, {
+        method: 'POST',
+        headers: {'Content-Type': 'application/json'},
+        body: JSON.stringify({mock})
+      });
+      const data = await res.json();
+      msg.textContent = `结果: ${data.status} | 收录 ${data.passed_count || 0} 条`;
+      await refreshAll();
+    }
+
+    refreshAll();
+  </script>
+</body>
+</html>
